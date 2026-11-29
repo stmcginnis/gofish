@@ -487,9 +487,12 @@ var ExtraFields = map[string][]string{
 // JSON value as any and assigns converter(value), so a vendor sending, say, a
 // number as a string no longer fails the whole decode. The converter is a
 // func(any) T in the schemas package, where T is the field's type: toInt,
-// toFloat32 and parseString in utils.go, or a type-specific one in a
-// *_custom.go file.
+// toFloat32, toFloat64 and parseString in utils.go, or a type-specific one
+// in a *_custom.go file.
 var LenientFields = map[string]string{
+	// Inspur NF5280M7 (AMI MegaRAC 5.23.05) sends the drive speeds as strings.
+	"Drive.CapableSpeedGbs":             "toFloat64",
+	"Drive.NegotiatedSpeedGbs":          "toFloat64",
 	"EventDestination.OriginResources":  "linkURIs",
 	"MappedVolume.LogicalUnitNumber":    "parseString",
 	"MemoryLocation.Channel":            "toInt",
