@@ -474,19 +474,39 @@ func TestPowerSensorEdgeCases(t *testing.T) {
 
 func TestSensorArrayExcerptUnmarshalJSON(t *testing.T) {
 	tests := []struct {
-		name      string
-		json      string
-		wantValue float64
+		name string
+		json string
+		want *float64
 	}{
 		{
-			name:      "Reading as number",
-			json:      `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": 25.5}`,
-			wantValue: 25.5,
+			name: "Reading as number",
+			json: `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": 25.5}`,
+			want: float64Ptr(25.5),
 		},
 		{
-			name:      "Reading as string",
-			json:      `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": "25.5"}`,
-			wantValue: 25.5,
+			name: "Reading as string",
+			json: `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": "25.5"}`,
+			want: float64Ptr(25.5),
+		},
+		{
+			name: "padded numeric string",
+			json: `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": " 6.0 "}`,
+			want: float64Ptr(6.0),
+		},
+		{
+			name: "NaN string",
+			json: `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": "NaN"}`,
+			want: nil,
+		},
+		{
+			name: "overflow string",
+			json: `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": "1e400"}`,
+			want: nil,
+		},
+		{
+			name: "underflow string",
+			json: `{"DataSourceUri": "/redfish/v1/Chassis/1/Sensors/Temp", "Reading": "1e-400"}`,
+			want: float64Ptr(0),
 		},
 	}
 
@@ -496,9 +516,7 @@ func TestSensorArrayExcerptUnmarshalJSON(t *testing.T) {
 			if err := json.Unmarshal([]byte(tt.json), &s); err != nil {
 				t.Fatalf("Failed to unmarshal: %v", err)
 			}
-			if *s.Reading != tt.wantValue {
-				t.Errorf("Got Reading %v, want %v", *s.Reading, tt.wantValue)
-			}
+			assertFloat64Ptr(t, tt.want, s.Reading)
 		})
 	}
 }
