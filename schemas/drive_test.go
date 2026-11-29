@@ -181,3 +181,75 @@ func TestDriveUpdate(t *testing.T) {
 		t.Errorf("Unexpected WriteCacheEnabled update payload: %s", calls[0].Payload)
 	}
 }
+
+// Inspur NF5280M7, BMC 5.23.05 (AMI MegaRAC), sends CapableSpeedGbs and
+// NegotiatedSpeedGbs as strings, such as "6.0".
+func TestDriveSpeedString(t *testing.T) {
+	ptr := func(f float64) *float64 { return &f }
+	for _, tc := range []struct {
+		speed string
+		want  *float64
+	}{
+		{`"6.0"`, ptr(6)},
+		{`"12"`, ptr(12)},
+		{`6.0`, ptr(6)},
+		{`0`, ptr(0)},
+		{`null`, nil},
+		{``, nil},
+		{`""`, nil},
+		{`"N/A"`, nil},
+	} {
+		body := `{"@odata.id": "/redfish/v1/Chassis/1/Drives/0", "Id": "0"`
+		if tc.speed != "" {
+			body += `, "CapableSpeedGbs": ` + tc.speed + `, "NegotiatedSpeedGbs": ` + tc.speed
+		}
+		body += `}`
+
+		var result Drive
+		if err := json.Unmarshal([]byte(body), &result); err != nil {
+			t.Fatalf("Error decoding %s: %s", body, err)
+		}
+		for name, got := range map[string]*float64{
+			"CapableSpeedGbs":    result.CapableSpeedGbs,
+			"NegotiatedSpeedGbs": result.NegotiatedSpeedGbs,
+		} {
+			if (got == nil) != (tc.want == nil) || (got != nil && *got != *tc.want) {
+				t.Errorf("%s from %s = %v, want %v", name, body, got, tc.want)
+			}
+		}
+	}
+}
+
+// TestDriveSpeedStringUpdate checks that a Drive with string speeds can still
+// be updated and that the read-only speeds are not sent.
+func TestDriveSpeedStringUpdate(t *testing.T) {
+	var result Drive
+	body := `{
+		"@odata.id": "/redfish/v1/Chassis/1/Drives/0",
+		"Id": "0",
+		"AssetTag": "old",
+		"CapableSpeedGbs": "6.0",
+		"NegotiatedSpeedGbs": "6.0"
+	}`
+	if err := json.Unmarshal([]byte(body), &result); err != nil {
+		t.Fatalf("Error decoding JSON: %s", err)
+	}
+
+	testClient := &TestClient{}
+	result.SetClient(testClient)
+	result.AssetTag = TestAssetTag
+	if err := result.Update(); err != nil {
+		t.Fatalf("Error making Update call: %s", err)
+	}
+
+	calls := testClient.CapturedCalls()
+	if len(calls) != 1 {
+		t.Fatalf("Expected 1 call, got %d", len(calls))
+	}
+	if !strings.Contains(calls[0].Payload, "AssetTag:TestAssetTag") {
+		t.Errorf("Unexpected AssetTag update payload: %s", calls[0].Payload)
+	}
+	if strings.Contains(calls[0].Payload, "SpeedGbs") {
+		t.Errorf("Unexpected speed in update payload: %s", calls[0].Payload)
+	}
+}

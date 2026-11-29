@@ -488,12 +488,14 @@ func (d *Drive) UnmarshalJSON(b []byte) error {
 	}
 	var tmp struct {
 		temp
-		Actions            dActions
-		Links              dLinks
-		Assembly           ResolvedLink[Assembly]           `json:"Assembly"`
-		Certificates       Link                             `json:"Certificates"`
-		EnvironmentMetrics ResolvedLink[EnvironmentMetrics] `json:"EnvironmentMetrics"`
-		Metrics            ResolvedLink[DriveMetrics]       `json:"Metrics"`
+		Actions                   dActions
+		Links                     dLinks
+		Assembly                  ResolvedLink[Assembly]           `json:"Assembly"`
+		LenientCapableSpeedGbs    any                              `json:"CapableSpeedGbs"`
+		Certificates              Link                             `json:"Certificates"`
+		EnvironmentMetrics        ResolvedLink[EnvironmentMetrics] `json:"EnvironmentMetrics"`
+		Metrics                   ResolvedLink[DriveMetrics]       `json:"Metrics"`
+		LenientNegotiatedSpeedGbs any                              `json:"NegotiatedSpeedGbs"`
 	}
 
 	err := json.Unmarshal(b, &tmp)
@@ -525,6 +527,8 @@ func (d *Drive) UnmarshalJSON(b []byte) error {
 	d.certificates = tmp.Certificates.String()
 	d.environmentMetrics = tmp.EnvironmentMetrics
 	d.metrics = tmp.Metrics
+	d.CapableSpeedGbs = toFloat64(tmp.LenientCapableSpeedGbs)
+	d.NegotiatedSpeedGbs = toFloat64(tmp.LenientNegotiatedSpeedGbs)
 
 	// This is a read/write object, so we need to save the raw object data for later
 	d.RawData = b
