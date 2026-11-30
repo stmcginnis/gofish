@@ -6,6 +6,7 @@ package schemas
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -182,5 +183,55 @@ func TestBadMemory(t *testing.T) {
 
 	if *result.MemoryLocation.Channel != 1 {
 		t.Errorf("Invalid MemoryLocation channel conversion, expected 1, got %v", result.MemoryLocation.Channel)
+	}
+}
+
+func TestMemoryLocationChannel(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		want *int
+	}{
+		{
+			name: "number",
+			json: `{"Channel":1}`,
+			want: intPtr(1),
+		},
+		{
+			name: "string",
+			json: `{"Channel":"1"}`,
+			want: intPtr(1),
+		},
+		{
+			name: "padded large integer string",
+			json: `{"Channel":" 16777217 "}`,
+			want: intPtr(16777217),
+		},
+		{
+			name: "large integer number",
+			json: `{"Channel":16777217}`,
+			want: intPtr(16777217),
+		},
+		{
+			name: "overflow number",
+			json: `{"Channel":1e40}`,
+			want: intPtr(math.MaxInt),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var loc MemoryLocation
+			if err := json.Unmarshal([]byte(tt.json), &loc); err != nil {
+				t.Fatalf("Failed to unmarshal: %v", err)
+			}
+			switch {
+			case tt.want == nil && loc.Channel == nil:
+			case tt.want == nil || loc.Channel == nil:
+				t.Errorf("Channel = %s, want %s", formatIntPtr(loc.Channel), formatIntPtr(tt.want))
+			case *loc.Channel != *tt.want:
+				t.Errorf("Channel = %d, want %d", *loc.Channel, *tt.want)
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ package schemas
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -749,6 +750,50 @@ func TestVoltageUnmarshalJSON_OptionalFields(t *testing.T) {
 	}
 	if voltage.ReadingVolts != nil {
 		t.Error("Expected ReadingVolts to be nil")
+	}
+}
+
+func TestVoltageReadingVoltsLenient(t *testing.T) {
+	tests := []struct {
+		name string
+		json string
+		want *float32
+	}{
+		{
+			name: "padded string",
+			json: `{"MemberId":"0","ReadingVolts":" 12.0 "}`,
+			want: float32Ptr(12.0),
+		},
+		{
+			name: "Inf string",
+			json: `{"MemberId":"0","ReadingVolts":"Inf"}`,
+			want: nil,
+		},
+		{
+			name: "overflow string",
+			json: `{"MemberId":"0","ReadingVolts":"1e40"}`,
+			want: float32Ptr(math.MaxFloat32),
+		},
+		{
+			name: "overflow number",
+			json: `{"MemberId":"0","ReadingVolts":1e40}`,
+			want: float32Ptr(math.MaxFloat32),
+		},
+		{
+			name: "negative overflow string",
+			json: `{"MemberId":"0","ReadingVolts":"-1e40"}`,
+			want: float32Ptr(-math.MaxFloat32),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var v Voltage
+			if err := json.Unmarshal([]byte(tt.json), &v); err != nil {
+				t.Fatalf("Failed to unmarshal: %v", err)
+			}
+			assertFloat32Ptr(t, tt.want, v.ReadingVolts)
+		})
 	}
 }
 
