@@ -734,7 +734,7 @@ func (c *APIClient) dumpResponse(resp *http.Response) error {
 	return nil
 }
 
-// logoutTimeout is how long Logout will wait to delete the session, including
+// logoutTimeout is how long one Logout DELETE attempt will wait, including
 // time spent queued behind other requests for the request semaphore. Tests
 // may change this value and must not use t.Parallel.
 var logoutTimeout = 30 * time.Second
@@ -743,11 +743,18 @@ var logoutTimeout = 30 * time.Second
 // a new connection.
 //
 // Logout ignores cancellation and the deadline of the client's context so a
-// short or cancelled context does not abort the DELETE. It waits at most
-// logoutTimeout, and that budget includes waiting for the request semaphore
-// used by other calls on the same client. MaxConcurrentRequests defaults to
-// 1, so a long GET or firmware upload holding the slot can cause Logout to
-// time out, leave the session on the service, and leave the token in place.
+// short or cancelled context does not abort the DELETE. Each DELETE attempt
+// is bounded by logoutTimeout, including time spent waiting for the request
+// semaphore. The semaphore is shared by this client, its WithContext copies,
+// and clients created by CloneWithSession. MaxConcurrentRequests defaults to
+// 1, so a long GET or firmware upload holding the slot can cause the attempt
+// to time out.
+//
+// Concurrent Logout calls on WithContext copies are serialized. If the
+// service does not respond, each call uses a full logoutTimeout and the
+// waits add up. Once a DELETE succeeds, later calls see no session and
+// return immediately. On timeout or a failed DELETE the token is kept, so
+// Logout can be retried.
 func (c *APIClient) Logout() {
 	if c == nil || c.Service == nil || c.auth == nil {
 		return

@@ -911,4 +911,91 @@ func TestLogoutUnresponsiveService(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Logout did not return for an unresponsive service")
 	}
+	if _, err := client.GetSession(); err != nil {
+		t.Errorf("expected the session to be kept after a Logout timeout: %v", err)
+	}
+}
+
+// TestConcurrentLogoutUnresponsiveService verifies that WithContext copies
+// serialize Logout, so each call against an unresponsive service gets its
+// own timeout and issues its own DELETE. The session is kept, so a later
+// Logout can retry.
+func TestConcurrentLogoutUnresponsiveService(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var intervals [][2]time.Time
+	handlerDone := make(chan struct{}, 4)
+	ts, reset, methods := recordingServer(func(r *http.Request) {
+		start := time.Now()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		mu.Lock()
+		intervals = append(intervals, [2]time.Time{start, time.Now()})
+		mu.Unlock()
+		handlerDone <- struct{}{}
+	})
+	defer ts.Close()
+	defer close(release)
+
+	// logoutTimeout is a package-level variable; this test must not use
+	// t.Parallel, and neither may any other test that reads it.
+	defer func(d time.Duration) { logoutTimeout = d }(logoutTimeout)
+	logoutTimeout = 50 * time.Millisecond
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	var wg sync.WaitGroup
+	for _, c := range []*APIClient{client, client.WithContext(context.Background())} {
+		wg.Add(1)
+		go func(c *APIClient) {
+			defer wg.Done()
+			c.Logout()
+		}(c)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Logout did not return for an unresponsive service")
+	}
+
+	deletes := methods(http.MethodDelete)
+	if len(deletes) != 2 {
+		t.Fatalf("expected one DELETE per Logout, got %v", deletes)
+	}
+	for i := 0; i < len(deletes); i++ {
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("DELETE handler did not finish after Logout returned")
+		}
+	}
+	mu.Lock()
+	got := append([][2]time.Time(nil), intervals...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("expected two DELETE attempts, got %d", len(got))
+	}
+	first, second := got[0], got[1]
+	if first[0].After(second[0]) {
+		first, second = second, first
+	}
+	if second[0].Before(first[1]) {
+		t.Errorf("Logout DELETE attempts overlapped; expected them to run one at a time")
+	}
+	if _, err := client.GetSession(); err != nil {
+		t.Errorf("expected the session to be kept after a Logout timeout: %v", err)
+	}
 }
