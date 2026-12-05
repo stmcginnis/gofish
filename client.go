@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/stmcginnis/gofish/schemas"
@@ -46,6 +47,10 @@ type APIClient struct {
 
 	// Auth information saved for later to be able to log out
 	auth *schemas.AuthToken
+
+	// authMu guards the session fields of auth. It is a pointer so that the
+	// copies made by WithContext keep sharing it, along with auth itself.
+	authMu *sync.RWMutex
 
 	// sem used to limit number of concurrent requests
 	sem chan bool
@@ -132,6 +137,7 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 		endpoint:   config.Endpoint,
 		dumpWriter: config.DumpWriter,
 		ctx:        ctx,
+		authMu:     new(sync.RWMutex),
 	}
 
 	if config.MaxConcurrentRequests <= 0 {
@@ -251,6 +257,7 @@ func setupClientWithEndpoint(ctx context.Context, endpoint string) (c *APIClient
 		endpoint: endpoint,
 		ctx:      ctx,
 		sem:      make(chan bool, 1),
+		authMu:   new(sync.RWMutex),
 	}
 	client.HTTPClient = &http.Client{}
 
@@ -371,6 +378,7 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 		return nil, err
 	}
 	newClient.auth = auth
+	newClient.authMu = new(sync.RWMutex)
 
 	return &newClient, err
 }
@@ -378,13 +386,29 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 // GetSession retrieves the session data from an initialized APIClient. An error
 // is returned if the client is not authenticated.
 func (c *APIClient) GetSession() (*Session, error) {
-	if c.auth == nil || c.auth.Session == "" {
+	auth := c.authSnapshot()
+	if auth == nil || auth.Session == "" {
 		return nil, fmt.Errorf("client not authenticated")
 	}
 	return &Session{
-		ID:    c.auth.Session,
-		Token: c.auth.Token,
+		ID:    auth.Session,
+		Token: auth.Token,
 	}, nil
+}
+
+// authSnapshot returns a copy of the client's auth information, or nil if the
+// client has none. Logout may clear the session while requests are in flight,
+// so readers work from a copy rather than from c.auth.
+func (c *APIClient) authSnapshot() *schemas.AuthToken {
+	if c.auth == nil {
+		return nil
+	}
+	if c.authMu != nil {
+		c.authMu.RLock()
+		defer c.authMu.RUnlock()
+	}
+	auth := *c.auth
+	return &auth
 }
 
 // Get performs a HEAD request against the Redfish service.
@@ -603,11 +627,11 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	}
 
 	// Add auth info if authenticated
-	if c.auth != nil {
-		if c.auth.Token != "" {
-			req.Header.Set("X-Auth-Token", c.auth.Token)
-		} else if c.auth.BasicAuth && c.auth.Username != "" && c.auth.Password != "" {
-			encodedAuth := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%v:%v", c.auth.Username, c.auth.Password)))
+	if auth := c.authSnapshot(); auth != nil {
+		if auth.Token != "" {
+			req.Header.Set("X-Auth-Token", auth.Token)
+		} else if auth.BasicAuth && auth.Username != "" && auth.Password != "" {
+			encodedAuth := base64.StdEncoding.EncodeToString([]byte(fmt.Sprintf("%v:%v", auth.Username, auth.Password)))
 			req.Header.Set("Authorization", fmt.Sprintf("Basic %v", encodedAuth))
 		}
 	}
@@ -701,14 +725,18 @@ func (c *APIClient) Logout() {
 	if c != nil && c.Service != nil && c.auth != nil {
 		// if APIClient is created with ConnectContext (f.e. with http request ctx)
 		// and passed context is cancelled (f.e. downstream request is aborted),
-		// we need to create a new context to clean up Redfish API session
+		// we need a new context to clean up Redfish API session. Use a copy of
+		// the client for that, because other goroutines may be reading c.ctx.
+		logoutClient := c
 		if c.ctx.Err() != nil {
-			c.ctx = context.Background()
+			logoutClient = c.WithContext(context.Background())
 		}
-		if err := c.Service.DeleteSession(c.auth.Session); err == nil {
+		if err := logoutClient.Service.DeleteSession(c.authSnapshot().Session); err == nil {
 			// Clean up invalid session token and ID upon successful Logout
+			c.authMu.Lock()
 			c.auth.Session = ""
 			c.auth.Token = ""
+			c.authMu.Unlock()
 		}
 
 		c.HTTPClient.CloseIdleConnections()

@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -400,4 +401,116 @@ func TestConcurrentConnectNoTLSConfigRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// newSessionServer serves a service root with a session service, so a client
+// can log in with a username and password and later log out.
+func newSessionServer() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+			w.Header().Set("X-Auth-Token", "token")
+			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, "{}")
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/redfish/v1/" || r.URL.Path == "/redfish/v1":
+			fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
+		default:
+			fmt.Fprint(w, "{}")
+		}
+	}))
+}
+
+// runConcurrently calls fn from several goroutines, n times each, while
+// logout runs once in another goroutine.
+func runConcurrently(logout func(), fn func(), n int) {
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < n; j++ {
+				fn()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		logout()
+	}()
+	wg.Wait()
+}
+
+// TestLogoutConcurrentWithRequests verifies that Logout can run while other
+// goroutines are sending requests and reading the session.
+func TestLogoutConcurrentWithRequests(t *testing.T) {
+	ts := newSessionServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass",
+		HTTPClient: ts.Client(), MaxConcurrentRequests: 4,
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	runConcurrently(client.Logout, func() {
+		resp, err := client.Get("/redfish/v1/Systems")
+		if err == nil {
+			schemas.DeferredCleanupHTTPResponse(resp)
+		}
+		_, _ = client.GetSession()
+	}, 30)
+}
+
+// TestLogoutCancelledContextConcurrentWithRequests verifies that Logout on a
+// client whose context was cancelled does not modify the context that other
+// goroutines are using.
+func TestLogoutCancelledContextConcurrentWithRequests(t *testing.T) {
+	ts := newSessionServer()
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	client, err := ConnectContext(ctx, ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass",
+		HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	cancel()
+
+	runConcurrently(client.Logout, func() {
+		resp, err := client.Get("/redfish/v1/Systems")
+		if err == nil {
+			schemas.DeferredCleanupHTTPResponse(resp)
+		}
+	}, 50)
+}
+
+// TestLogoutClearsSessionOnClones verifies that Logout through a WithContext
+// copy is visible to the original client, since both share the session.
+func TestLogoutClearsSessionOnClones(t *testing.T) {
+	ts := newSessionServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	if _, err := client.GetSession(); err != nil {
+		t.Fatalf("expected a session before logout: %v", err)
+	}
+
+	client.WithContext(context.Background()).Logout()
+
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected no session after logout through a copy")
+	}
 }
