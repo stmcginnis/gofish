@@ -372,6 +372,9 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 	if origAuth.Session != "" {
 		return nil, fmt.Errorf("client already has a session")
 	}
+	if origAuth.Username == "" {
+		return nil, fmt.Errorf("client has no credentials to create a session")
+	}
 
 	newClient := *c
 	newClient.HTTPClient = c.HTTPClient
@@ -409,7 +412,9 @@ func (c *APIClient) GetSession() (*Session, error) {
 
 // authSnapshot returns a copy of the client's auth information, and false if
 // the client has none. Logout may clear the session while requests are in
-// flight, so readers work from a copy rather than from c.auth.
+// flight, so readers work from a copy rather than from c.auth. A nil authMu
+// is tolerated so a hand-built APIClient does not panic; it provides no
+// synchronization.
 func (c *APIClient) authSnapshot() (schemas.AuthToken, bool) {
 	if c.auth == nil {
 		return schemas.AuthToken{}, false
@@ -729,12 +734,20 @@ func (c *APIClient) dumpResponse(resp *http.Response) error {
 	return nil
 }
 
-// logoutTimeout bounds how long Logout waits for the service to delete the
-// session.
+// logoutTimeout is how long Logout will wait to delete the session, including
+// time spent queued behind other requests for the request semaphore. Tests
+// may change this value and must not use t.Parallel.
 var logoutTimeout = 30 * time.Second
 
-// Logout will delete any active session. Useful to defer logout when creating
+// Logout deletes any active session. Useful to defer logout when creating
 // a new connection.
+//
+// Logout ignores cancellation and the deadline of the client's context so a
+// short or cancelled context does not abort the DELETE. It waits at most
+// logoutTimeout, and that budget includes waiting for the request semaphore
+// used by other calls on the same client. MaxConcurrentRequests defaults to
+// 1, so a long GET or firmware upload holding the slot can cause Logout to
+// time out, leave the session on the service, and leave the token in place.
 func (c *APIClient) Logout() {
 	if c == nil || c.Service == nil || c.auth == nil {
 		return
@@ -768,7 +781,8 @@ func (c *APIClient) Logout() {
 }
 
 // clearSession cleans up the invalid session token and ID after a successful
-// Logout.
+// Logout. A nil authMu is tolerated so a hand-built APIClient does not
+// panic; it provides no synchronization.
 func (c *APIClient) clearSession() {
 	if c.authMu != nil {
 		c.authMu.Lock()

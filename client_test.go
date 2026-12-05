@@ -573,6 +573,11 @@ func recordingServer(onDelete func(r *http.Request)) (ts *httptest.Server, reset
 // DELETE when the client has no session to tear down, including BasicAuth
 // and a reused token with an empty session ID. It still closes idle
 // connections, which is not observed here.
+//
+// This only observes that no DELETE reaches the service. A DELETE of an
+// empty session URL is already rejected locally by runRequestWithHeaders,
+// so the test would still pass if Logout called DeleteSession("") instead
+// of returning early.
 func TestLogoutWithoutSessionDoesNotDelete(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -660,9 +665,11 @@ func TestCloneWithSessionWithoutCredentials(t *testing.T) {
 }
 
 // TestCloneWithSessionConcurrentWithLogout verifies that CloneWithSession can
-// run while Logout clears the session of the client being cloned.
+// run while Logout clears the session of the client being cloned. A session
+// client has no stored username, so every clone attempt must fail: with
+// "already has a session" before Logout, or with a credentials error after.
 func TestCloneWithSessionConcurrentWithLogout(t *testing.T) {
-	ts, _, _ := recordingServer(nil)
+	ts, reset, methods := recordingServer(nil)
 	defer ts.Close()
 
 	client, err := Connect(ClientConfig{
@@ -671,12 +678,107 @@ func TestCloneWithSessionConcurrentWithLogout(t *testing.T) {
 	if err != nil {
 		t.Fatalf("connect failed: %v", err)
 	}
+	reset()
 
 	runConcurrently(client.Logout, func() {
-		if clone, err := client.CloneWithSession(); err == nil {
+		clone, err := client.CloneWithSession()
+		if err == nil {
 			clone.Logout()
+			t.Error("CloneWithSession unexpectedly succeeded on a session client")
 		}
 	}, 5)
+
+	// Logout has finished, so a further clone must also fail and must not
+	// POST empty credentials to the session service.
+	if clone, err := client.CloneWithSession(); err == nil {
+		clone.Logout()
+		t.Error("CloneWithSession unexpectedly succeeded after Logout")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 0 {
+		t.Errorf("CloneWithSession posted empty credentials: %v", posts)
+	}
+}
+
+// TestCloneWithSessionTokenOnly verifies that a client holding only a token
+// and an empty session ID cannot be cloned into a new session, and does not
+// POST empty credentials to the session service.
+func TestCloneWithSessionTokenOnly(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, HTTPClient: ts.Client(),
+		Session: &Session{ID: "", Token: "tok"},
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	if clone, err := client.CloneWithSession(); err == nil {
+		clone.Logout()
+		t.Fatal("expected an error cloning a token-only client")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 0 {
+		t.Errorf("CloneWithSession posted empty credentials: %v", posts)
+	}
+}
+
+// TestCloneWithSessionAfterLogout verifies that a session client cannot be
+// cloned after Logout. CreateSession does not keep the username and
+// password, and Logout only clears the session and token.
+func TestCloneWithSessionAfterLogout(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	client.Logout()
+	reset()
+
+	if clone, err := client.CloneWithSession(); err == nil {
+		clone.Logout()
+		t.Fatal("expected an error cloning a client after Logout")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 0 {
+		t.Errorf("CloneWithSession posted empty credentials: %v", posts)
+	}
+}
+
+// TestCloneWithSessionFromBasicAuth verifies that a basic-auth client, which
+// stores a username, can be cloned into a session client.
+func TestCloneWithSessionFromBasicAuth(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass",
+		BasicAuth: true, HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	clone, err := client.CloneWithSession()
+	if err != nil {
+		t.Fatalf("expected to clone a basic-auth client: %v", err)
+	}
+	defer clone.Logout()
+
+	if _, err := clone.GetSession(); err != nil {
+		t.Fatalf("expected the clone to have a session: %v", err)
+	}
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected the original basic-auth client to still have no session")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 1 || posts[0] != "POST /redfish/v1/SessionService/Sessions" {
+		t.Errorf("expected one POST to create a session, got %v", posts)
+	}
 }
 
 // TestLogoutClientWithoutLocksOrContext verifies that Logout does not panic on
@@ -787,6 +889,8 @@ func TestLogoutUnresponsiveService(t *testing.T) {
 	defer ts.Close()
 	defer close(release)
 
+	// logoutTimeout is a package-level variable; this test must not use
+	// t.Parallel, and neither may any other test that reads it.
 	defer func(d time.Duration) { logoutTimeout = d }(logoutTimeout)
 	logoutTimeout = 50 * time.Millisecond
 
