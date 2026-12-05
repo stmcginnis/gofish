@@ -52,6 +52,10 @@ type APIClient struct {
 	// copies made by WithContext keep sharing it, along with auth itself.
 	authMu *sync.RWMutex
 
+	// logoutMu serializes Logout across the copies made by WithContext, so
+	// the shared session is deleted only once.
+	logoutMu *sync.Mutex
+
 	// sem used to limit number of concurrent requests
 	sem chan bool
 
@@ -138,6 +142,7 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 		dumpWriter: config.DumpWriter,
 		ctx:        ctx,
 		authMu:     new(sync.RWMutex),
+		logoutMu:   new(sync.Mutex),
 	}
 
 	if config.MaxConcurrentRequests <= 0 {
@@ -258,6 +263,7 @@ func setupClientWithEndpoint(ctx context.Context, endpoint string) (c *APIClient
 		ctx:      ctx,
 		sem:      make(chan bool, 1),
 		authMu:   new(sync.RWMutex),
+		logoutMu: new(sync.Mutex),
 	}
 	client.HTTPClient = &http.Client{}
 
@@ -359,7 +365,11 @@ func (c *APIClient) WithContext(ctx context.Context) *APIClient {
 
 // CloneWithSession will create a new Client with a session instead of basic auth.
 func (c *APIClient) CloneWithSession() (*APIClient, error) {
-	if c.auth != nil && c.auth.Session != "" {
+	origAuth, ok := c.authSnapshot()
+	if !ok {
+		return nil, fmt.Errorf("client has no credentials to create a session")
+	}
+	if origAuth.Session != "" {
 		return nil, fmt.Errorf("client already has a session")
 	}
 
@@ -372,13 +382,14 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 	newClient.Service = service
 
 	auth, err := newClient.Service.CreateSession(
-		newClient.auth.Username,
-		newClient.auth.Password)
+		origAuth.Username,
+		origAuth.Password)
 	if err != nil {
 		return nil, err
 	}
 	newClient.auth = auth
 	newClient.authMu = new(sync.RWMutex)
+	newClient.logoutMu = new(sync.Mutex)
 
 	return &newClient, err
 }
@@ -386,8 +397,8 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 // GetSession retrieves the session data from an initialized APIClient. An error
 // is returned if the client is not authenticated.
 func (c *APIClient) GetSession() (*Session, error) {
-	auth := c.authSnapshot()
-	if auth == nil || auth.Session == "" {
+	auth, ok := c.authSnapshot()
+	if !ok || auth.Session == "" {
 		return nil, fmt.Errorf("client not authenticated")
 	}
 	return &Session{
@@ -396,19 +407,18 @@ func (c *APIClient) GetSession() (*Session, error) {
 	}, nil
 }
 
-// authSnapshot returns a copy of the client's auth information, or nil if the
-// client has none. Logout may clear the session while requests are in flight,
-// so readers work from a copy rather than from c.auth.
-func (c *APIClient) authSnapshot() *schemas.AuthToken {
+// authSnapshot returns a copy of the client's auth information, and false if
+// the client has none. Logout may clear the session while requests are in
+// flight, so readers work from a copy rather than from c.auth.
+func (c *APIClient) authSnapshot() (schemas.AuthToken, bool) {
 	if c.auth == nil {
-		return nil
+		return schemas.AuthToken{}, false
 	}
 	if c.authMu != nil {
 		c.authMu.RLock()
 		defer c.authMu.RUnlock()
 	}
-	auth := *c.auth
-	return &auth
+	return *c.auth, true
 }
 
 // Get performs a HEAD request against the Redfish service.
@@ -627,7 +637,7 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	}
 
 	// Add auth info if authenticated
-	if auth := c.authSnapshot(); auth != nil {
+	if auth, ok := c.authSnapshot(); ok {
 		if auth.Token != "" {
 			req.Header.Set("X-Auth-Token", auth.Token)
 		} else if auth.BasicAuth && auth.Username != "" && auth.Password != "" {
@@ -719,33 +729,53 @@ func (c *APIClient) dumpResponse(resp *http.Response) error {
 	return nil
 }
 
+// logoutTimeout bounds how long Logout waits for the service to delete the
+// session.
+var logoutTimeout = 30 * time.Second
+
 // Logout will delete any active session. Useful to defer logout when creating
 // a new connection.
 func (c *APIClient) Logout() {
-	if c != nil && c.Service != nil && c.auth != nil {
-		// if APIClient is created with ConnectContext (f.e. with http request ctx)
-		// and passed context is cancelled (f.e. downstream request is aborted),
-		// we need a new context to clean up Redfish API session. Use a copy of
-		// the client for that, because other goroutines may be reading c.ctx.
-		logoutClient := c
-		if c.ctx.Err() != nil {
-			logoutClient = c.WithContext(context.Background())
-		}
-		// Only a session-based login has a session URL to delete. BasicAuth
-		// and a token reused with an empty session ID have nothing to tear
-		// down on the service; DeleteSession("") would only fail locally.
-		if session := c.authSnapshot().Session; session != "" {
-			if err := logoutClient.Service.DeleteSession(session); err == nil {
-				// Clean up invalid session token and ID upon successful Logout
-				c.authMu.Lock()
-				c.auth.Session = ""
-				c.auth.Token = ""
-				c.authMu.Unlock()
-			}
-		}
-
-		c.HTTPClient.CloseIdleConnections()
+	if c == nil || c.Service == nil || c.auth == nil {
+		return
 	}
+	if c.logoutMu != nil {
+		c.logoutMu.Lock()
+		defer c.logoutMu.Unlock()
+	}
+
+	// Only a session-based login has a session URL to delete. BasicAuth
+	// and a token reused with an empty session ID have nothing to tear
+	// down on the service; DeleteSession("") would only fail locally.
+	if auth, _ := c.authSnapshot(); auth.Session != "" {
+		// The client context may be cancelled (f.e. downstream request is
+		// aborted) before or during Logout, so delete the session with a
+		// bounded context of its own. Use a copy of the client for that,
+		// because other goroutines may be reading c.ctx.
+		parent := c.ctx
+		if parent == nil {
+			parent = context.Background()
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), logoutTimeout)
+		defer cancel()
+
+		if err := c.WithContext(ctx).Service.DeleteSession(auth.Session); err == nil {
+			c.clearSession()
+		}
+	}
+
+	c.HTTPClient.CloseIdleConnections()
+}
+
+// clearSession cleans up the invalid session token and ID after a successful
+// Logout.
+func (c *APIClient) clearSession() {
+	if c.authMu != nil {
+		c.authMu.Lock()
+		defer c.authMu.Unlock()
+	}
+	c.auth.Session = ""
+	c.auth.Token = ""
 }
 
 // SetDumpWriter sets the client the DumpWriter dynamically
