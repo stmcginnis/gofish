@@ -514,3 +514,113 @@ func TestLogoutClearsSessionOnClones(t *testing.T) {
 		t.Error("expected no session after logout through a copy")
 	}
 }
+
+// recordingServer is a service root that records every request so tests can
+// assert which methods and paths Logout issues.
+func recordingServer() (ts *httptest.Server, requests *[]string) {
+	var mu sync.Mutex
+	var got []string
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+			w.Header().Set("X-Auth-Token", "token")
+			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, "{}")
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/redfish/v1/" || r.URL.Path == "/redfish/v1":
+			fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
+		default:
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "{}")
+		}
+	}))
+	return ts, &got
+}
+
+func methods(got *[]string, method string) []string {
+	var out []string
+	for _, r := range *got {
+		if strings.HasPrefix(r, method+" ") {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// TestLogoutWithoutSessionDoesNotDelete verifies that Logout does not send a
+// DELETE when the client has no session to tear down, including BasicAuth
+// and a reused token with an empty session ID. It still closes idle
+// connections, which is not observed here.
+func TestLogoutWithoutSessionDoesNotDelete(t *testing.T) {
+	tests := []struct {
+		name   string
+		config func(endpoint string, httpClient *http.Client) ClientConfig
+	}{
+		{
+			name: "basic auth",
+			config: func(endpoint string, httpClient *http.Client) ClientConfig {
+				return ClientConfig{
+					Endpoint: endpoint, Username: "user", Password: "pass",
+					BasicAuth: true, HTTPClient: httpClient,
+				}
+			},
+		},
+		{
+			name: "token with empty session ID",
+			config: func(endpoint string, httpClient *http.Client) ClientConfig {
+				return ClientConfig{
+					Endpoint: endpoint, HTTPClient: httpClient,
+					Session: &Session{ID: "", Token: "tok"},
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, got := recordingServer()
+			defer ts.Close()
+
+			client, err := Connect(tt.config(ts.URL, ts.Client()))
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+			*got = nil
+
+			client.Logout()
+
+			if deletes := methods(got, http.MethodDelete); len(deletes) != 0 {
+				t.Errorf("Logout sent unexpected DELETE requests: %v", deletes)
+			}
+		})
+	}
+}
+
+// TestLogoutSessionSendsOneDelete verifies that Logout of a session-based
+// client sends exactly one DELETE to the session URL.
+func TestLogoutSessionSendsOneDelete(t *testing.T) {
+	ts, got := recordingServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	*got = nil
+
+	client.Logout()
+
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected no session after logout")
+	}
+	deletes := methods(got, http.MethodDelete)
+	if len(deletes) != 1 || deletes[0] != "DELETE /redfish/v1/SessionService/Sessions/1" {
+		t.Errorf("expected one DELETE of the session, got %v", deletes)
+	}
+}

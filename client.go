@@ -731,12 +731,17 @@ func (c *APIClient) Logout() {
 		if c.ctx.Err() != nil {
 			logoutClient = c.WithContext(context.Background())
 		}
-		if err := logoutClient.Service.DeleteSession(c.authSnapshot().Session); err == nil {
-			// Clean up invalid session token and ID upon successful Logout
-			c.authMu.Lock()
-			c.auth.Session = ""
-			c.auth.Token = ""
-			c.authMu.Unlock()
+		// Only a session-based login has a session URL to delete. BasicAuth
+		// and a token reused with an empty session ID have nothing to tear
+		// down on the service; DeleteSession("") would only fail locally.
+		if session := c.authSnapshot().Session; session != "" {
+			if err := logoutClient.Service.DeleteSession(session); err == nil {
+				// Clean up invalid session token and ID upon successful Logout
+				c.authMu.Lock()
+				c.auth.Session = ""
+				c.auth.Token = ""
+				c.authMu.Unlock()
+			}
 		}
 
 		c.HTTPClient.CloseIdleConnections()
