@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -400,4 +401,601 @@ func TestConcurrentConnectNoTLSConfigRace(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// newSessionServer serves a service root with a session service, so a client
+// can log in with a username and password and later log out.
+func newSessionServer() *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+			w.Header().Set("X-Auth-Token", "token")
+			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, "{}")
+		case r.Method == http.MethodDelete:
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/redfish/v1/" || r.URL.Path == "/redfish/v1":
+			fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
+		default:
+			fmt.Fprint(w, "{}")
+		}
+	}))
+}
+
+// runConcurrently calls fn from several goroutines, n times each, while
+// logout runs once in another goroutine.
+func runConcurrently(logout func(), fn func(), n int) {
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < n; j++ {
+				fn()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		logout()
+	}()
+	wg.Wait()
+}
+
+// TestLogoutConcurrentWithRequests verifies that Logout can run while other
+// goroutines are sending requests and reading the session.
+func TestLogoutConcurrentWithRequests(t *testing.T) {
+	ts := newSessionServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass",
+		HTTPClient: ts.Client(), MaxConcurrentRequests: 4,
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	runConcurrently(client.Logout, func() {
+		resp, err := client.Get("/redfish/v1/Systems")
+		if err == nil {
+			schemas.DeferredCleanupHTTPResponse(resp)
+		}
+		_, _ = client.GetSession()
+	}, 30)
+}
+
+// TestLogoutCancelledContextConcurrentWithRequests verifies that Logout on a
+// client whose context was cancelled does not modify the context that other
+// goroutines are using.
+func TestLogoutCancelledContextConcurrentWithRequests(t *testing.T) {
+	ts := newSessionServer()
+	defer ts.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	client, err := ConnectContext(ctx, ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass",
+		HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	cancel()
+
+	runConcurrently(client.Logout, func() {
+		resp, err := client.Get("/redfish/v1/Systems")
+		if err == nil {
+			schemas.DeferredCleanupHTTPResponse(resp)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("expected context.Canceled from a cancelled client, got %v", err)
+		}
+	}, 50)
+
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected the session to be deleted despite the cancelled context")
+	}
+}
+
+// TestLogoutClearsSessionOnClones verifies that Logout through a WithContext
+// copy is visible to the original client, since both share the session.
+func TestLogoutClearsSessionOnClones(t *testing.T) {
+	ts := newSessionServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	if _, err := client.GetSession(); err != nil {
+		t.Fatalf("expected a session before logout: %v", err)
+	}
+
+	client.WithContext(context.Background()).Logout()
+
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected no session after logout through a copy")
+	}
+}
+
+// recordingServer is a service root that records every request so tests can
+// assert which methods and paths Logout issues. If onDelete is not nil, it runs
+// before a DELETE is answered. reset and methods read the record under its lock.
+func recordingServer(onDelete func(r *http.Request)) (ts *httptest.Server, reset func(), methods func(method string) []string) {
+	var mu sync.Mutex
+	var got []string
+	ts = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		got = append(got, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+			w.Header().Set("X-Auth-Token", "token")
+			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, "{}")
+		case r.Method == http.MethodDelete:
+			if onDelete != nil {
+				onDelete(r)
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case r.URL.Path == "/redfish/v1/" || r.URL.Path == "/redfish/v1":
+			fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
+		default:
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, "{}")
+		}
+	}))
+	reset = func() {
+		mu.Lock()
+		defer mu.Unlock()
+		got = nil
+	}
+	methods = func(method string) []string {
+		mu.Lock()
+		defer mu.Unlock()
+		var out []string
+		for _, r := range got {
+			if strings.HasPrefix(r, method+" ") {
+				out = append(out, r)
+			}
+		}
+		return out
+	}
+	return ts, reset, methods
+}
+
+// TestLogoutWithoutSessionDoesNotDelete verifies that Logout does not send a
+// DELETE when the client has no session to tear down, including BasicAuth
+// and a reused token with an empty session ID. It still closes idle
+// connections, which is not observed here.
+//
+// This only observes that no DELETE reaches the service. A DELETE of an
+// empty session URL is already rejected locally by runRequestWithHeaders,
+// so the test would still pass if Logout called DeleteSession("") instead
+// of returning early.
+func TestLogoutWithoutSessionDoesNotDelete(t *testing.T) {
+	tests := []struct {
+		name   string
+		config func(endpoint string, httpClient *http.Client) ClientConfig
+	}{
+		{
+			name: "basic auth",
+			config: func(endpoint string, httpClient *http.Client) ClientConfig {
+				return ClientConfig{
+					Endpoint: endpoint, Username: "user", Password: "pass",
+					BasicAuth: true, HTTPClient: httpClient,
+				}
+			},
+		},
+		{
+			name: "token with empty session ID",
+			config: func(endpoint string, httpClient *http.Client) ClientConfig {
+				return ClientConfig{
+					Endpoint: endpoint, HTTPClient: httpClient,
+					Session: &Session{ID: "", Token: "tok"},
+				}
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, reset, methods := recordingServer(nil)
+			defer ts.Close()
+
+			client, err := Connect(tt.config(ts.URL, ts.Client()))
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+			reset()
+
+			client.Logout()
+
+			if deletes := methods(http.MethodDelete); len(deletes) != 0 {
+				t.Errorf("Logout sent unexpected DELETE requests: %v", deletes)
+			}
+		})
+	}
+}
+
+// TestLogoutSessionSendsOneDelete verifies that Logout of a session-based
+// client sends exactly one DELETE to the session URL.
+func TestLogoutSessionSendsOneDelete(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	client.Logout()
+
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected no session after logout")
+	}
+	deletes := methods(http.MethodDelete)
+	if len(deletes) != 1 || deletes[0] != "DELETE /redfish/v1/SessionService/Sessions/1" {
+		t.Errorf("expected one DELETE of the session, got %v", deletes)
+	}
+}
+
+// TestCloneWithSessionWithoutCredentials verifies that cloning a client that
+// has no credentials, such as one from ConnectDefault, returns an error.
+func TestCloneWithSessionWithoutCredentials(t *testing.T) {
+	ts, _, _ := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := ConnectDefault(ts.URL)
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	if clone, err := client.CloneWithSession(); err == nil {
+		clone.Logout()
+		t.Error("expected an error cloning a client without credentials")
+	}
+}
+
+// TestCloneWithSessionConcurrentWithLogout verifies that CloneWithSession can
+// run while Logout clears the session of the client being cloned. A session
+// client has no stored username, so every clone attempt must fail: with
+// "already has a session" before Logout, or with a credentials error after.
+func TestCloneWithSessionConcurrentWithLogout(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	runConcurrently(client.Logout, func() {
+		clone, err := client.CloneWithSession()
+		if err == nil {
+			clone.Logout()
+			t.Error("CloneWithSession unexpectedly succeeded on a session client")
+		}
+	}, 5)
+
+	// Logout has finished, so a further clone must also fail and must not
+	// POST empty credentials to the session service.
+	if clone, err := client.CloneWithSession(); err == nil {
+		clone.Logout()
+		t.Error("CloneWithSession unexpectedly succeeded after Logout")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 0 {
+		t.Errorf("CloneWithSession posted empty credentials: %v", posts)
+	}
+}
+
+// TestCloneWithSessionTokenOnly verifies that a client holding only a token
+// and an empty session ID cannot be cloned into a new session, and does not
+// POST empty credentials to the session service.
+func TestCloneWithSessionTokenOnly(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, HTTPClient: ts.Client(),
+		Session: &Session{ID: "", Token: "tok"},
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	if clone, err := client.CloneWithSession(); err == nil {
+		clone.Logout()
+		t.Fatal("expected an error cloning a token-only client")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 0 {
+		t.Errorf("CloneWithSession posted empty credentials: %v", posts)
+	}
+}
+
+// TestCloneWithSessionAfterLogout verifies that a session client cannot be
+// cloned after Logout. CreateSession does not keep the username and
+// password, and Logout only clears the session and token.
+func TestCloneWithSessionAfterLogout(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	client.Logout()
+	reset()
+
+	if clone, err := client.CloneWithSession(); err == nil {
+		clone.Logout()
+		t.Fatal("expected an error cloning a client after Logout")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 0 {
+		t.Errorf("CloneWithSession posted empty credentials: %v", posts)
+	}
+}
+
+// TestCloneWithSessionFromBasicAuth verifies that a basic-auth client, which
+// stores a username, can be cloned into a session client.
+func TestCloneWithSessionFromBasicAuth(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass",
+		BasicAuth: true, HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	clone, err := client.CloneWithSession()
+	if err != nil {
+		t.Fatalf("expected to clone a basic-auth client: %v", err)
+	}
+	defer clone.Logout()
+
+	if _, err := clone.GetSession(); err != nil {
+		t.Fatalf("expected the clone to have a session: %v", err)
+	}
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected the original basic-auth client to still have no session")
+	}
+	if posts := methods(http.MethodPost); len(posts) != 1 || posts[0] != "POST /redfish/v1/SessionService/Sessions" {
+		t.Errorf("expected one POST to create a session, got %v", posts)
+	}
+}
+
+// TestLogoutClientWithoutLocksOrContext verifies that Logout does not panic on
+// a client built without a context or auth lock.
+func TestLogoutClientWithoutLocksOrContext(t *testing.T) {
+	tests := []struct {
+		name string
+		ctx  context.Context
+		mu   *sync.RWMutex
+	}{
+		{name: "nil auth lock", ctx: context.Background()},
+		{name: "nil context", mu: new(sync.RWMutex)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, _, methods := recordingServer(nil)
+			defer ts.Close()
+
+			client := &APIClient{
+				ctx:        tt.ctx,
+				endpoint:   ts.URL,
+				HTTPClient: ts.Client(),
+				sem:        make(chan bool, 1),
+				authMu:     tt.mu,
+				auth:       &schemas.AuthToken{Session: "/redfish/v1/SessionService/Sessions/1", Token: "token"},
+			}
+			client.Service = &Service{}
+			client.Service.SetClient(client)
+
+			client.Logout()
+
+			if _, err := client.GetSession(); err == nil {
+				t.Error("expected no session after logout")
+			}
+			if deletes := methods(http.MethodDelete); len(deletes) != 1 {
+				t.Errorf("expected one DELETE of the session, got %v", deletes)
+			}
+		})
+	}
+}
+
+// TestConcurrentLogoutSendsOneDelete verifies that a client and its copy
+// logging out at the same time delete the shared session only once.
+func TestConcurrentLogoutSendsOneDelete(t *testing.T) {
+	ts, reset, methods := recordingServer(func(*http.Request) {
+		time.Sleep(50 * time.Millisecond)
+	})
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	var wg sync.WaitGroup
+	for _, c := range []*APIClient{client, client.WithContext(context.Background())} {
+		wg.Add(1)
+		go func(c *APIClient) {
+			defer wg.Done()
+			c.Logout()
+		}(c)
+	}
+	wg.Wait()
+
+	if deletes := methods(http.MethodDelete); len(deletes) != 1 {
+		t.Errorf("expected one DELETE of the session, got %v", deletes)
+	}
+}
+
+// TestLogoutContextCancelledDuringDelete verifies that cancelling the client
+// context while Logout is deleting the session does not abort the DELETE.
+func TestLogoutContextCancelledDuringDelete(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ts, _, _ := recordingServer(func(*http.Request) {
+		cancel()
+		time.Sleep(100 * time.Millisecond)
+	})
+	defer ts.Close()
+
+	client, err := ConnectContext(ctx, ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	client.Logout()
+
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected the session to be deleted despite the cancelled context")
+	}
+}
+
+// TestLogoutUnresponsiveService verifies that Logout gives up on a service
+// that never answers the DELETE instead of blocking forever.
+func TestLogoutUnresponsiveService(t *testing.T) {
+	release := make(chan struct{})
+	ts, _, _ := recordingServer(func(r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	defer ts.Close()
+	defer close(release)
+
+	// logoutTimeout is a package-level variable; this test must not use
+	// t.Parallel, and neither may any other test that reads it.
+	defer func(d time.Duration) { logoutTimeout = d }(logoutTimeout)
+	logoutTimeout = 50 * time.Millisecond
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		client.Logout()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Logout did not return for an unresponsive service")
+	}
+	if _, err := client.GetSession(); err != nil {
+		t.Errorf("expected the session to be kept after a Logout timeout: %v", err)
+	}
+}
+
+// TestConcurrentLogoutUnresponsiveService verifies that WithContext copies
+// serialize Logout, so each call against an unresponsive service gets its
+// own timeout and issues its own DELETE. The session is kept, so a later
+// Logout can retry.
+func TestConcurrentLogoutUnresponsiveService(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var intervals [][2]time.Time
+	handlerDone := make(chan struct{}, 4)
+	ts, reset, methods := recordingServer(func(r *http.Request) {
+		start := time.Now()
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+		mu.Lock()
+		intervals = append(intervals, [2]time.Time{start, time.Now()})
+		mu.Unlock()
+		handlerDone <- struct{}{}
+	})
+	defer ts.Close()
+	defer close(release)
+
+	// logoutTimeout is a package-level variable; this test must not use
+	// t.Parallel, and neither may any other test that reads it.
+	defer func(d time.Duration) { logoutTimeout = d }(logoutTimeout)
+	logoutTimeout = 50 * time.Millisecond
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	var wg sync.WaitGroup
+	for _, c := range []*APIClient{client, client.WithContext(context.Background())} {
+		wg.Add(1)
+		go func(c *APIClient) {
+			defer wg.Done()
+			c.Logout()
+		}(c)
+	}
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Logout did not return for an unresponsive service")
+	}
+
+	deletes := methods(http.MethodDelete)
+	if len(deletes) != 2 {
+		t.Fatalf("expected one DELETE per Logout, got %v", deletes)
+	}
+	for i := 0; i < len(deletes); i++ {
+		select {
+		case <-handlerDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("DELETE handler did not finish after Logout returned")
+		}
+	}
+	mu.Lock()
+	got := append([][2]time.Time(nil), intervals...)
+	mu.Unlock()
+	if len(got) != 2 {
+		t.Fatalf("expected two DELETE attempts, got %d", len(got))
+	}
+	first, second := got[0], got[1]
+	if first[0].After(second[0]) {
+		first, second = second, first
+	}
+	if second[0].Before(first[1]) {
+		t.Errorf("Logout DELETE attempts overlapped; expected them to run one at a time")
+	}
+	if _, err := client.GetSession(); err != nil {
+		t.Errorf("expected the session to be kept after a Logout timeout: %v", err)
+	}
 }
