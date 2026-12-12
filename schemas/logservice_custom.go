@@ -75,11 +75,7 @@ func (l *LogService) CollectDiagnosticData(params *LogServiceCollectDiagnosticDa
 		return "", taskInfo, err
 	}
 
-	if location := resp.Header["Location"]; len(location) > 0 && location[0] != "" {
-		return location[0], nil, nil
-	}
-
-	return "", nil, nil
+	return resp.Header.Get("Location"), nil, nil
 }
 
 // For Redfish v1.2+
