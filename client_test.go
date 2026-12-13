@@ -10,10 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -403,24 +405,55 @@ func TestConcurrentConnectNoTLSConfigRace(t *testing.T) {
 	wg.Wait()
 }
 
-// newSessionServer serves a service root with a session service, so a client
+// sessionHandler serves a service root with a session service, so a client
 // can log in with a username and password and later log out.
+var sessionHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+		w.Header().Set("X-Auth-Token", "token")
+		w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, "{}")
+	case r.Method == http.MethodDelete:
+		w.WriteHeader(http.StatusNoContent)
+	case r.URL.Path == "/redfish/v1/" || r.URL.Path == "/redfish/v1":
+		fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
+	default:
+		fmt.Fprint(w, "{}")
+	}
+})
+
+// newSessionServer starts a server that uses sessionHandler.
 func newSessionServer() *httptest.Server {
-	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
-			w.Header().Set("X-Auth-Token", "token")
-			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
-			w.WriteHeader(http.StatusCreated)
-			fmt.Fprint(w, "{}")
-		case r.Method == http.MethodDelete:
-			w.WriteHeader(http.StatusNoContent)
-		case r.URL.Path == "/redfish/v1/" || r.URL.Path == "/redfish/v1":
-			fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
-		default:
-			fmt.Fprint(w, "{}")
+	return httptest.NewServer(sessionHandler)
+}
+
+// newConnCountingServer starts a server that uses sessionHandler and counts
+// the TCP connections it accepts, so a test can tell whether a request reused
+// an idle keep-alive connection or had to open a new one. The server counts a
+// connection before it serves any request on it, so the count is current
+// once a response has been received.
+func newConnCountingServer() (ts *httptest.Server, accepted func() int32) {
+	var n atomic.Int32
+	ts = httptest.NewUnstartedServer(sessionHandler)
+	ts.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			n.Add(1)
 		}
-	}))
+	}
+	ts.Start()
+	return ts, n.Load
+}
+
+// getAndDrain sends a GET through client and reads and closes the response,
+// which returns a keep-alive connection to the idle pool.
+func getAndDrain(t *testing.T, client *APIClient, url string) {
+	t.Helper()
+	resp, err := client.Get(url)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", url, err)
+	}
+	schemas.DeferredCleanupHTTPResponse(resp)
 }
 
 // runConcurrently calls fn from several goroutines, n times each, while
@@ -571,8 +604,9 @@ func recordingServer(onDelete func(r *http.Request)) (ts *httptest.Server, reset
 
 // TestLogoutWithoutSessionDoesNotDelete verifies that Logout does not send a
 // DELETE when the client has no session to tear down, including BasicAuth
-// and a reused token with an empty session ID. It still closes idle
-// connections, which is not observed here.
+// and a reused token with an empty session ID. Which idle connections
+// Logout closes is covered by TestLogoutKeepsSharedHTTPClientConnections
+// and TestLogoutClosesOwnHTTPClientConnections.
 //
 // This only observes that no DELETE reaches the service. A DELETE of an
 // empty session URL is already rejected locally by runRequestWithHeaders,
@@ -644,6 +678,88 @@ func TestLogoutSessionSendsOneDelete(t *testing.T) {
 	deletes := methods(http.MethodDelete)
 	if len(deletes) != 1 || deletes[0] != "DELETE /redfish/v1/SessionService/Sessions/1" {
 		t.Errorf("expected one DELETE of the session, got %v", deletes)
+	}
+}
+
+// TestLogoutKeepsSharedHTTPClientConnections verifies that Logout leaves the
+// idle connections of a caller-supplied HTTP client open. A service that
+// monitors many BMCs may share one HTTP client between their APIClients, and
+// closing its pool on every Logout makes every other BMC reconnect.
+func TestLogoutKeepsSharedHTTPClientConnections(t *testing.T) {
+	tests := []struct {
+		name      string
+		basicAuth bool
+	}{
+		{name: "session"},
+		{name: "basic auth", basicAuth: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			loggingOut := newSessionServer()
+			defer loggingOut.Close()
+			other, accepted := newConnCountingServer()
+			defer other.Close()
+
+			shared := &http.Client{Transport: &http.Transport{}}
+			defer shared.CloseIdleConnections()
+			connect := func(endpoint string, basicAuth bool) *APIClient {
+				client, err := Connect(ClientConfig{
+					Endpoint: endpoint, Username: "user", Password: "pass", BasicAuth: basicAuth,
+					HTTPClient: shared, ReuseConnections: true, NoModifyTransport: true,
+				})
+				if err != nil {
+					t.Fatalf("connect to %s failed: %v", endpoint, err)
+				}
+				return client
+			}
+			client := connect(loggingOut.URL, tt.basicAuth)
+			otherClient := connect(other.URL, true)
+			before := accepted()
+
+			client.Logout()
+			getAndDrain(t, otherClient, "/redfish/v1/Systems")
+
+			if opened := accepted() - before; opened != 0 {
+				t.Errorf("Logout closed the shared client's idle connection to another service: %d new connection(s) opened", opened)
+			}
+		})
+	}
+}
+
+// TestLogoutClosesOwnHTTPClientConnections verifies that Logout still closes
+// the idle connections of an HTTP client that gofish built itself, so a
+// client that is dropped after Logout does not keep sockets open until they
+// time out.
+func TestLogoutClosesOwnHTTPClientConnections(t *testing.T) {
+	tests := []struct {
+		name      string
+		basicAuth bool
+	}{
+		{name: "session"},
+		{name: "basic auth", basicAuth: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ts, accepted := newConnCountingServer()
+			defer ts.Close()
+
+			client, err := Connect(ClientConfig{
+				Endpoint: ts.URL, Username: "user", Password: "pass", BasicAuth: tt.basicAuth,
+				ReuseConnections: true,
+			})
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+			defer client.HTTPClient.CloseIdleConnections()
+
+			client.Logout()
+			before := accepted()
+			getAndDrain(t, client, "/redfish/v1/Systems")
+
+			if opened := accepted() - before; opened != 1 {
+				t.Errorf("expected Logout to close the idle connection so the next request opens one, got %d new connection(s)", opened)
+			}
+		})
 	}
 }
 
