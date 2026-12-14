@@ -307,3 +307,86 @@ func TestEthernetInterfaceIPv6(t *testing.T) {
 		t.Errorf("The 3rd IPv6 address's prefix length should be 128, got: %d", result.IPv6Addresses[1].PrefixLength)
 	}
 }
+
+// TestEthernetInterfaceUpdateStaticAddresses tests that unset members of
+// static addresses are left out of the update payload.
+func TestEthernetInterfaceUpdateStaticAddresses(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(e *EthernetInterface)
+		want   string
+	}{
+		{
+			name: "IPv4 without gateway",
+			change: func(e *EthernetInterface) {
+				e.IPv4StaticAddresses = []IPv4Address{
+					{Address: "10.0.0.5", SubnetMask: "255.255.255.0"},
+				}
+			},
+			want: "map[IPv4StaticAddresses:[map[Address:10.0.0.5 SubnetMask:255.255.255.0]]]",
+		},
+		{
+			name: "IPv4 with gateway",
+			change: func(e *EthernetInterface) {
+				e.IPv4StaticAddresses = []IPv4Address{
+					{Address: "10.0.0.5", SubnetMask: "255.255.255.0", Gateway: "10.0.0.1"},
+				}
+			},
+			want: "map[IPv4StaticAddresses:[map[Address:10.0.0.5 Gateway:10.0.0.1 SubnetMask:255.255.255.0]]]",
+		},
+		{
+			name: "IPv4 with origin",
+			change: func(e *EthernetInterface) {
+				e.IPv4Addresses = []IPv4Address{
+					{Address: "10.0.0.5", SubnetMask: "255.255.255.0", AddressOrigin: StaticIPv4AddressOrigin},
+				}
+			},
+			want: "map[IPv4Addresses:[map[Address:10.0.0.5 AddressOrigin:Static SubnetMask:255.255.255.0]]]",
+		},
+		{
+			name: "IPv6",
+			change: func(e *EthernetInterface) {
+				e.IPv6StaticAddresses = []IPv6StaticAddress{
+					{Address: "2001:db8::5", PrefixLength: 64},
+				}
+			},
+			want: "map[IPv6StaticAddresses:[map[Address:2001:db8::5 PrefixLength:64]]]",
+		},
+		{
+			name: "IPv6 default gateway",
+			change: func(e *EthernetInterface) {
+				e.IPv6StaticDefaultGateways = []IPv6GatewayStaticAddress{
+					{Address: "2001:db8::1", PrefixLength: 64},
+				}
+			},
+			want: "map[IPv6StaticDefaultGateways:[map[Address:2001:db8::1 PrefixLength:64]]]",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var result EthernetInterface
+			if err := json.NewDecoder(strings.NewReader(ethernetInterfaceBody)).Decode(&result); err != nil {
+				t.Fatalf("Error decoding JSON: %s", err)
+			}
+
+			testClient := &TestClient{}
+			result.SetClient(testClient)
+
+			tt.change(&result)
+
+			if err := result.Update(); err != nil {
+				t.Fatalf("Error making Update call: %s", err)
+			}
+
+			calls := testClient.CapturedCalls()
+			if len(calls) != 1 {
+				t.Fatalf("Expected one call, got %d", len(calls))
+			}
+
+			if calls[0].Payload != tt.want {
+				t.Errorf("Unexpected update payload:\n got: %s\nwant: %s", calls[0].Payload, tt.want)
+			}
+		})
+	}
+}

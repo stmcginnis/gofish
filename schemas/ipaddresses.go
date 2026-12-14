@@ -66,18 +66,18 @@ type IPv4Address struct {
 	Address string
 	// AddressOrigin shall contain the IP address origin for this network
 	// interface.
-	AddressOrigin IPv4AddressOrigin
+	AddressOrigin IPv4AddressOrigin `json:",omitempty"`
 	// Gateway shall contain the IPv4 default gateway address for this interface.
 	// If DHCPv4 is enabled on the interface and is configured to set the IPv4
 	// default gateway address, this property becomes read-only. If multiple IPv4
 	// addresses are present on the same interface, only a single default gateway
 	// is allowed. Any additional IPv4 addresses shall not have a default gateway
 	// specified.
-	Gateway string
+	Gateway string `json:",omitempty"`
 	// OEM shall contain the OEM extensions. All values for properties contained in
 	// this object shall conform to the Redfish Specification-described
 	// requirements.
-	OEM json.RawMessage `json:"Oem"`
+	OEM json.RawMessage `json:"Oem,omitempty"`
 	// SubnetMask shall contain the IPv4 subnet mask for this address. If DHCPv4 is
 	// enabled on the interface, this property becomes read-only.
 	SubnetMask string
@@ -120,7 +120,7 @@ type IPv6GatewayStaticAddress struct {
 	// requirements.
 	//
 	// Version added: v1.1.0
-	OEM json.RawMessage `json:"Oem"`
+	OEM json.RawMessage `json:"Oem,omitempty"`
 	// PrefixLength Provides the IPv6 network prefix length, in bits, for this
 	// address.
 	//
@@ -137,7 +137,7 @@ type IPv6StaticAddress struct {
 	// OEM shall contain the OEM extensions. All values for properties contained in
 	// this object shall conform to the Redfish Specification-described
 	// requirements.
-	OEM json.RawMessage `json:"Oem"`
+	OEM json.RawMessage `json:"Oem,omitempty"`
 	// PrefixLength shall contain the IPv6 network prefix length, in bits, for this
 	// address.
 	PrefixLength uint8
