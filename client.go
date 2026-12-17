@@ -390,6 +390,8 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 
 	newClient := *c
 	newClient.HTTPClient = c.HTTPClient
+	// The clone shares c's HTTP client, so leave closing its pool to c.
+	newClient.ownedHTTPClient = nil
 	service, err := ServiceRoot(&newClient)
 	if err != nil {
 		return nil, err

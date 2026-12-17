@@ -763,6 +763,37 @@ func TestLogoutClosesOwnHTTPClientConnections(t *testing.T) {
 	}
 }
 
+// TestCloneWithSessionLogoutKeepsParentConnections verifies that logging out
+// a clone created by CloneWithSession leaves the parent's idle connections
+// open. The clone shares the parent's HTTP client, so closing its pool would
+// make the parent reconnect.
+func TestCloneWithSessionLogoutKeepsParentConnections(t *testing.T) {
+	ts, accepted := newConnCountingServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass",
+		BasicAuth: true, ReuseConnections: true,
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer client.HTTPClient.CloseIdleConnections()
+
+	clone, err := client.CloneWithSession()
+	if err != nil {
+		t.Fatalf("clone failed: %v", err)
+	}
+
+	clone.Logout()
+	before := accepted()
+	getAndDrain(t, client, "/redfish/v1/Systems")
+
+	if opened := accepted() - before; opened != 0 {
+		t.Errorf("clone Logout closed the parent's idle connection: %d new connection(s) opened", opened)
+	}
+}
+
 // TestCloneWithSessionWithoutCredentials verifies that cloning a client that
 // has no credentials, such as one from ConnectDefault, returns an error.
 func TestCloneWithSessionWithoutCredentials(t *testing.T) {
