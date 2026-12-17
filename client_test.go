@@ -681,6 +681,52 @@ func TestLogoutSessionSendsOneDelete(t *testing.T) {
 	}
 }
 
+// TestLogoutClearsSessionOn404 verifies that Logout clears the session when
+// the service answers the DELETE with 404, because the session is already
+// gone. A later Logout must not send another DELETE.
+func TestLogoutClearsSessionOn404(t *testing.T) {
+	var mu sync.Mutex
+	var deletes []string
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+			w.Header().Set("X-Auth-Token", "token")
+			w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, "{}")
+		case r.Method == http.MethodDelete:
+			mu.Lock()
+			deletes = append(deletes, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
+		}
+	}))
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	client.Logout()
+
+	if _, err := client.GetSession(); err == nil {
+		t.Error("expected the session to be cleared after a 404 DELETE")
+	}
+
+	client.Logout()
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deletes) != 1 || deletes[0] != "DELETE /redfish/v1/SessionService/Sessions/1" {
+		t.Errorf("expected one DELETE of the session, got %v", deletes)
+	}
+}
+
 // TestLogoutKeepsSharedHTTPClientConnections verifies that Logout leaves the
 // idle connections of a caller-supplied HTTP client open. A service that
 // monitors many BMCs may share one HTTP client between their APIClients, and
