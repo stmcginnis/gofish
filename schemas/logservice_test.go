@@ -175,6 +175,33 @@ func TestLogServiceCollectDiagnosticsDataSuccess(t *testing.T) {
 	assertEquals(t, diagnosticLocation, location)
 }
 
+// TestLogServiceCollectDiagnosticsDataNoLocation checks that a synchronous
+// response without a Location header returns an empty location and no error.
+func TestLogServiceCollectDiagnosticsDataNoLocation(t *testing.T) {
+	logSvc, testClient := initLogServiceClient(t, logServiceBody)
+
+	testClient.CustomReturnForActions = map[string][]any{
+		http.MethodPost: []any{
+			&http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{},
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+			},
+		}}
+
+	location, taskInfo, err := logSvc.CollectDiagnosticData(&LogServiceCollectDiagnosticDataParameters{
+		DiagnosticDataType: ManagerLogDiagnosticDataTypes,
+	})
+	if err != nil {
+		t.Errorf("Error triggering diagnostic data: %s", err)
+	}
+	if taskInfo != nil {
+		t.Errorf("Unexpected task info: %+v", taskInfo)
+	}
+
+	assertEquals(t, "", location)
+}
+
 // TestLogServiceCollectDiagnosticsDataUnsupported
 func TestLogServiceCollectionDiagnosticsDataUnsupported(t *testing.T) {
 	logSvc, _ := initLogServiceClient(t, logServiceBodyNoDiag)
