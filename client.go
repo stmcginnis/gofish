@@ -99,7 +99,9 @@ type ClientConfig struct {
 	// Insecure controls whether to enforce SSL certificate validity.
 	Insecure bool
 
-	// Controls TLS handshake timeout
+	// TLSHandshakeTimeout is the TLS handshake timeout in seconds.
+	// When zero or negative, http.DefaultTransport's default (10s) is used.
+	// To disable the timeout, pass a custom HTTPClient.
 	TLSHandshakeTimeout int
 
 	// HTTPClient is the optional client to connect with. Logout does not
@@ -162,7 +164,7 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 	if config.HTTPClient == nil {
 		defaultTransport := http.DefaultTransport.(*http.Transport)
 		tlsHandshakeTimeout := defaultTransport.TLSHandshakeTimeout
-		if config.TLSHandshakeTimeout != 0 {
+		if config.TLSHandshakeTimeout > 0 {
 			tlsHandshakeTimeout = time.Duration(config.TLSHandshakeTimeout) * time.Second
 		}
 		transport := &http.Transport{
@@ -214,7 +216,7 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 			transport.IdleConnTimeout = 1 * time.Minute
 		}
 
-		if config.TLSHandshakeTimeout != 0 {
+		if config.TLSHandshakeTimeout > 0 {
 			transport.TLSHandshakeTimeout = time.Duration(config.TLSHandshakeTimeout) * time.Second
 		}
 	}

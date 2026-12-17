@@ -1163,6 +1163,7 @@ func TestConnectDefaultTLSHandshakeTimeout(t *testing.T) {
 		want     time.Duration
 	}{
 		{"unset keeps the default", 0, false, http.DefaultTransport.(*http.Transport).TLSHandshakeTimeout},
+		{"negative keeps the default", -1, false, http.DefaultTransport.(*http.Transport).TLSHandshakeTimeout},
 		{"explicit value is used", 3, false, 3 * time.Second},
 		{"explicit value is used with NoModifyTransport", 3, true, 3 * time.Second},
 	} {
