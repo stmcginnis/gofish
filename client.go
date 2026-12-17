@@ -42,6 +42,12 @@ type APIClient struct {
 	// HTTPClient is for direct http actions
 	HTTPClient *http.Client
 
+	// ownedHTTPClient is the HTTP client gofish built for this connection,
+	// or nil if the caller supplied one. Logout closes idle connections only
+	// on a client gofish owns, because a caller's client may be shared with
+	// connections to other services.
+	ownedHTTPClient *http.Client
+
 	// Service is the ServiceRoot of this Redfish instance
 	Service *Service
 
@@ -96,7 +102,9 @@ type ClientConfig struct {
 	// Controls TLS handshake timeout
 	TLSHandshakeTimeout int
 
-	// HTTPClient is the optional client to connect with.
+	// HTTPClient is the optional client to connect with. Logout does not
+	// close its idle connections, so it can be shared with clients for other
+	// services; close them yourself when you no longer need the client.
 	HTTPClient *http.Client
 
 	// DumpWriter is an optional io.Writer to receive dumps of HTTP
@@ -172,6 +180,7 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 		}
 
 		config.HTTPClient = &http.Client{Transport: transport}
+		client.ownedHTTPClient = config.HTTPClient
 	}
 
 	client.HTTPClient = config.HTTPClient
@@ -265,6 +274,9 @@ func setupClientWithEndpoint(ctx context.Context, endpoint string) (c *APIClient
 		authMu:   new(sync.RWMutex),
 		logoutMu: new(sync.Mutex),
 	}
+	// This client uses http.DefaultTransport, which the whole process
+	// shares, so it is not recorded as owned and Logout leaves its pool
+	// alone.
 	client.HTTPClient = &http.Client{}
 
 	// Fetch the service root
@@ -378,6 +390,8 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 
 	newClient := *c
 	newClient.HTTPClient = c.HTTPClient
+	// The clone shares c's HTTP client, so leave closing its pool to c.
+	newClient.ownedHTTPClient = nil
 	service, err := ServiceRoot(&newClient)
 	if err != nil {
 		return nil, err
@@ -755,6 +769,10 @@ var logoutTimeout = 30 * time.Second
 // waits add up. Once a DELETE succeeds, later calls see no session and
 // return immediately. On timeout or a failed DELETE the token is kept, so
 // Logout can be retried.
+//
+// Logout then closes the idle connections of the HTTP client if gofish built
+// it. A client passed in ClientConfig.HTTPClient is left alone, because it
+// may be shared with clients for other services.
 func (c *APIClient) Logout() {
 	if c == nil || c.Service == nil || c.auth == nil {
 		return
@@ -784,7 +802,11 @@ func (c *APIClient) Logout() {
 		}
 	}
 
-	c.HTTPClient.CloseIdleConnections()
+	// Closing a caller-supplied client's pool would also drop the
+	// keep-alive connections of every other service that shares it.
+	if c.ownedHTTPClient != nil && c.HTTPClient == c.ownedHTTPClient {
+		c.HTTPClient.CloseIdleConnections()
+	}
 }
 
 // clearSession cleans up the invalid session token and ID after a successful
