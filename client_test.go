@@ -727,6 +727,60 @@ func TestLogoutClearsSessionOn404(t *testing.T) {
 	}
 }
 
+// TestLogoutKeepsSessionOnOtherErrors verifies that Logout preserves the
+// session and token when the DELETE fails with a non-404 HTTP error, so a
+// later Logout can still retry.
+func TestLogoutKeepsSessionOnOtherErrors(t *testing.T) {
+	for _, status := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var mu sync.Mutex
+			var deletes []string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.Method == http.MethodPost && r.URL.Path == "/redfish/v1/SessionService/Sessions":
+					w.Header().Set("X-Auth-Token", "token")
+					w.Header().Set("Location", "/redfish/v1/SessionService/Sessions/1")
+					w.WriteHeader(http.StatusCreated)
+					fmt.Fprint(w, "{}")
+				case r.Method == http.MethodDelete:
+					mu.Lock()
+					deletes = append(deletes, r.Method+" "+r.URL.Path)
+					mu.Unlock()
+					w.WriteHeader(status)
+				default:
+					fmt.Fprint(w, `{"@odata.id":"/redfish/v1/","Links":{"Sessions":{"@odata.id":"/redfish/v1/SessionService/Sessions"}}}`)
+				}
+			}))
+			defer ts.Close()
+
+			client, err := Connect(ClientConfig{
+				Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+			})
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+
+			client.Logout()
+
+			auth, err := client.GetSession()
+			if err != nil {
+				t.Fatalf("expected session to remain after %d DELETE, got error: %v", status, err)
+			}
+			if auth.Token != "token" || auth.ID != "/redfish/v1/SessionService/Sessions/1" {
+				t.Errorf("unexpected auth after %d DELETE: %+v", status, auth)
+			}
+
+			client.Logout()
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(deletes) != 2 {
+				t.Errorf("expected two DELETE attempts after %d, got %v", status, deletes)
+			}
+		})
+	}
+}
+
 // TestLogoutKeepsSharedHTTPClientConnections verifies that Logout leaves the
 // idle connections of a caller-supplied HTTP client open. A service that
 // monitors many BMCs may share one HTTP client between their APIClients, and
