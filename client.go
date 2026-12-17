@@ -161,6 +161,10 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 
 	if config.HTTPClient == nil {
 		defaultTransport := http.DefaultTransport.(*http.Transport)
+		tlsHandshakeTimeout := defaultTransport.TLSHandshakeTimeout
+		if config.TLSHandshakeTimeout != 0 {
+			tlsHandshakeTimeout = time.Duration(config.TLSHandshakeTimeout) * time.Second
+		}
 		transport := &http.Transport{
 			Proxy:                 defaultTransport.Proxy,
 			DialContext:           defaultTransport.DialContext,
@@ -172,7 +176,7 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 			// below and net/http's HTTP/2 setup write into whatever config a
 			// transport holds.
 			TLSClientConfig:     defaultTransport.TLSClientConfig.Clone(),
-			TLSHandshakeTimeout: time.Duration(config.TLSHandshakeTimeout) * time.Second,
+			TLSHandshakeTimeout: tlsHandshakeTimeout,
 			// Without this, Go disables HTTP/2 negotiation whenever TLSClientConfig
 			// is non-nil. Setting it to true re-enables ALPN-based negotiation so
 			// the protocol is selected during the TLS handshake as usual.

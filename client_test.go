@@ -1146,3 +1146,39 @@ func TestConcurrentLogoutUnresponsiveService(t *testing.T) {
 		t.Errorf("expected the session to be kept after a Logout timeout: %v", err)
 	}
 }
+
+// TestConnectDefaultTLSHandshakeTimeout checks that a client built by gofish
+// keeps net/http's default TLS handshake timeout when TLSHandshakeTimeout is
+// not set, and still honors an explicit value.
+func TestConnectDefaultTLSHandshakeTimeout(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("{}")) //nolint
+	}))
+	defer ts.Close()
+
+	for _, tc := range []struct {
+		name     string
+		seconds  int
+		noModify bool
+		want     time.Duration
+	}{
+		{"unset keeps the default", 0, false, http.DefaultTransport.(*http.Transport).TLSHandshakeTimeout},
+		{"explicit value is used", 3, false, 3 * time.Second},
+		{"explicit value is used with NoModifyTransport", 3, true, 3 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, err := Connect(ClientConfig{Endpoint: ts.URL, TLSHandshakeTimeout: tc.seconds, NoModifyTransport: tc.noModify})
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+
+			transport, ok := c.HTTPClient.Transport.(*http.Transport)
+			if !ok {
+				t.Fatalf("unexpected transport type %T", c.HTTPClient.Transport)
+			}
+			if transport.TLSHandshakeTimeout != tc.want {
+				t.Errorf("TLSHandshakeTimeout = %v, want %v", transport.TLSHandshakeTimeout, tc.want)
+			}
+		})
+	}
+}
