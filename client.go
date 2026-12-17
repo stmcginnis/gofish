@@ -10,6 +10,7 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -767,8 +768,9 @@ var logoutTimeout = 30 * time.Second
 // Concurrent Logout calls on WithContext copies are serialized. If the
 // service does not respond, each call uses a full logoutTimeout and the
 // waits add up. Once a DELETE succeeds, later calls see no session and
-// return immediately. On timeout or a failed DELETE the token is kept, so
-// Logout can be retried.
+// return immediately. A DELETE answered with 404 means the session is
+// already gone, so the token is cleared as well. On timeout or any other
+// failed DELETE the token is kept, so Logout can be retried.
 //
 // Logout then closes the idle connections of the HTTP client if gofish built
 // it. A client passed in ClientConfig.HTTPClient is left alone, because it
@@ -797,7 +799,11 @@ func (c *APIClient) Logout() {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), logoutTimeout)
 		defer cancel()
 
-		if err := c.WithContext(ctx).Service.DeleteSession(auth.Session); err == nil {
+		// A 404 means the service no longer has the session, so the token
+		// is cleared as well. Any other error keeps it for a retry.
+		var rfErr *schemas.Error
+		err := c.WithContext(ctx).Service.DeleteSession(auth.Session)
+		if err == nil || (errors.As(err, &rfErr) && rfErr.HTTPReturnedStatusCode == http.StatusNotFound) {
 			c.clearSession()
 		}
 	}
