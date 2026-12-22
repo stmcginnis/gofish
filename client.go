@@ -69,6 +69,16 @@ type APIClient struct {
 	// dumpWriter will receive HTTP dumps if non-nil.
 	dumpWriter io.Writer
 
+	// dumpMu guards the dumpWriter field. It is only held to read, replace
+	// or copy the field, never while writing a dump. It is a pointer, shared
+	// by the copies made by WithContext and CloneWithSession.
+	dumpMu *sync.Mutex
+
+	// dumpWriteMu serializes writes to the dump writer, across the same
+	// copies as dumpMu. It is separate from dumpMu so that a writer that
+	// blocks does not hold up clients that have no dump writer.
+	dumpWriteMu *sync.Mutex
+
 	// keepAlive is a flag to indicate if we should try to keep idle connections open
 	keepAlive bool
 
@@ -111,7 +121,7 @@ type ClientConfig struct {
 	HTTPClient *http.Client
 
 	// DumpWriter is an optional io.Writer to receive dumps of HTTP
-	// requests and responses.
+	// requests and responses. See SetDumpWriter for how it is used.
 	DumpWriter io.Writer
 
 	// BasicAuth tells the APIClient if basic auth should be used (true) or token based auth must be used (false)
@@ -149,18 +159,16 @@ func setupClientWithConfig(ctx context.Context, config *ClientConfig) (c *APICli
 	}
 
 	client := &APIClient{
-		endpoint:   config.Endpoint,
-		dumpWriter: config.DumpWriter,
-		ctx:        ctx,
-		authMu:     new(sync.RWMutex),
-		logoutMu:   new(sync.Mutex),
+		endpoint:    config.Endpoint,
+		dumpWriter:  config.DumpWriter,
+		ctx:         ctx,
+		authMu:      new(sync.RWMutex),
+		logoutMu:    new(sync.Mutex),
+		dumpMu:      new(sync.Mutex),
+		dumpWriteMu: new(sync.Mutex),
 	}
 
-	if config.MaxConcurrentRequests <= 0 {
-		client.sem = make(chan bool, 1)
-	} else {
-		client.sem = make(chan bool, config.MaxConcurrentRequests)
-	}
+	client.sem = make(chan bool, max(1, config.MaxConcurrentRequests))
 
 	if config.HTTPClient == nil {
 		defaultTransport := http.DefaultTransport.(*http.Transport)
@@ -275,11 +283,13 @@ func setupClientWithEndpoint(ctx context.Context, endpoint string) (c *APIClient
 	}
 
 	client := &APIClient{
-		endpoint: endpoint,
-		ctx:      ctx,
-		sem:      make(chan bool, 1),
-		authMu:   new(sync.RWMutex),
-		logoutMu: new(sync.Mutex),
+		endpoint:    endpoint,
+		ctx:         ctx,
+		sem:         make(chan bool, 1),
+		authMu:      new(sync.RWMutex),
+		logoutMu:    new(sync.Mutex),
+		dumpMu:      new(sync.Mutex),
+		dumpWriteMu: new(sync.Mutex),
 	}
 	// This client uses http.DefaultTransport, which the whole process
 	// shares, so it is not recorded as owned and Logout leaves its pool
@@ -367,7 +377,9 @@ func (c *APIClient) GetService() *Service {
 
 // WithContext returns a copy of the client using the provided context
 func (c *APIClient) WithContext(ctx context.Context) *APIClient {
+	c.lockDump()
 	newClient := *c
+	c.unlockDump()
 	newClient.ctx = ctx
 
 	// clone the service onto the new client so that any requests against it use the proper client
@@ -395,7 +407,9 @@ func (c *APIClient) CloneWithSession() (*APIClient, error) {
 		return nil, fmt.Errorf("client has no credentials to create a session")
 	}
 
+	c.lockDump()
 	newClient := *c
+	c.unlockDump()
 	newClient.HTTPClient = c.HTTPClient
 	// The clone shares c's HTTP client, so leave closing its pool to c.
 	newClient.ownedHTTPClient = nil
@@ -679,7 +693,7 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	}
 
 	// Dump request if needed.
-	if c.dumpWriter != nil {
+	if c.currentDumpWriter() != nil {
 		if err := c.dumpRequest(req); err != nil {
 			return nil, err
 		}
@@ -695,7 +709,7 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	}
 
 	// Dump response if needed.
-	if c.dumpWriter != nil {
+	if c.currentDumpWriter() != nil {
 		if err := c.dumpResponse(resp); err != nil {
 			defer schemas.DeferredCleanupHTTPResponse(resp)
 			return nil, err
@@ -723,6 +737,10 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	return resp, err
 }
 
+// errRequestDump is returned, wrapped with the writer's error, for a request
+// that was not sent because its dump could not be written.
+var errRequestDump = errors.New("unable to write request dump")
+
 // dumpRequest writes outgoing client requests to dumpWriter
 func (c *APIClient) dumpRequest(req *http.Request) error {
 	d, err := httputil.DumpRequestOut(req, true)
@@ -730,29 +748,62 @@ func (c *APIClient) dumpRequest(req *http.Request) error {
 		return schemas.ConstructError(0, []byte(err.Error()))
 	}
 
-	d = append(d, '\n')
-	_, err = c.dumpWriter.Write(d)
-	if err != nil {
-		panic(err)
+	if err := c.writeDump(d); err != nil {
+		return fmt.Errorf("%w: %w", errRequestDump, err)
 	}
-
 	return nil
 }
 
-// dumpRequest writes incoming responses to dumpWriter
+// dumpResponse writes incoming responses to dumpWriter. A failure to write
+// the dump is ignored: the service has already processed the request, so an
+// error would hide its result and could make the caller send it again.
 func (c *APIClient) dumpResponse(resp *http.Response) error {
 	d, err := httputil.DumpResponse(resp, true)
 	if err != nil {
 		return schemas.ConstructError(0, []byte(err.Error()))
 	}
 
-	d = append(d, '\n')
-	_, err = c.dumpWriter.Write(d)
-	if err != nil {
-		panic(err)
+	_ = c.writeDump(d)
+	return nil
+}
+
+// lockDump and unlockDump guard the dump writer. A nil dumpMu is tolerated
+// so a hand-built APIClient does not panic.
+func (c *APIClient) lockDump() {
+	if c.dumpMu != nil {
+		c.dumpMu.Lock()
+	}
+}
+
+func (c *APIClient) unlockDump() {
+	if c.dumpMu != nil {
+		c.dumpMu.Unlock()
+	}
+}
+
+// currentDumpWriter returns the dump writer, or nil if none is set.
+func (c *APIClient) currentDumpWriter() io.Writer {
+	c.lockDump()
+	defer c.unlockDump()
+	return c.dumpWriter
+}
+
+// writeDump writes one dump to the dump writer. Writes are serialized for the
+// client and its copies, so dumps from concurrent requests are not mixed.
+func (c *APIClient) writeDump(d []byte) error {
+	if c.dumpWriteMu != nil {
+		c.dumpWriteMu.Lock()
+		defer c.dumpWriteMu.Unlock()
 	}
 
-	return nil
+	// Look up the writer after the wait, as it may have been replaced or
+	// removed in the meantime.
+	w := c.currentDumpWriter()
+	if w == nil {
+		return nil
+	}
+	_, err := w.Write(append(d, '\n'))
+	return err
 }
 
 // logoutTimeout is how long one Logout DELETE attempt will wait, including
@@ -808,7 +859,15 @@ func (c *APIClient) Logout() {
 		// A 404 means the service no longer has the session, so the token
 		// is cleared as well. Any other error keeps it for a retry.
 		var rfErr *schemas.Error
-		err := c.WithContext(ctx).Service.DeleteSession(auth.Session)
+		client := c.WithContext(ctx)
+		err := client.Service.DeleteSession(auth.Session)
+		if errors.Is(err, errRequestDump) {
+			// The DELETE was not sent. A broken dump writer, such as a file
+			// closed before a deferred Logout, must not leave the session
+			// open, so send it without a dump.
+			client.SetDumpWriter(nil)
+			err = client.Service.DeleteSession(auth.Session)
+		}
 		if err == nil || (errors.As(err, &rfErr) && rfErr.HTTPReturnedStatusCode == http.StatusNotFound) {
 			c.clearSession()
 		}
@@ -833,8 +892,22 @@ func (c *APIClient) clearSession() {
 	c.auth.Token = ""
 }
 
-// SetDumpWriter sets the client the DumpWriter dynamically
+// SetDumpWriter sets the client the DumpWriter dynamically.
+//
+// Each request is dumped before it is sent. If that dump cannot be written,
+// the request is not sent and the writer's error is returned; only Logout
+// goes ahead without the dump. A response dump that cannot be written is
+// ignored, because the service has already processed the request.
+//
+// Dumps from the client and its WithContext and CloneWithSession copies are
+// written one at a time, so a slow writer holds up all requests that are
+// dumped, including the DELETE sent by Logout. A writer must not send
+// requests through a client that dumps to it. SetDumpWriter does not wait
+// for a dump that is being written, so the previous writer may still be in
+// use when it returns.
 func (c *APIClient) SetDumpWriter(writer io.Writer) {
+	c.lockDump()
+	defer c.unlockDump()
 	c.dumpWriter = writer
 }
 

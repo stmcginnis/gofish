@@ -5,10 +5,12 @@
 package gofish
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -1163,87 +1165,100 @@ func TestLogoutUnresponsiveService(t *testing.T) {
 	}
 }
 
+// deleteCounter is an http.RoundTripper that counts the DELETE requests a
+// client sends and how many of them were in flight at the same time.
+type deleteCounter struct {
+	http.RoundTripper
+
+	mu                      sync.Mutex
+	sent, active, maxActive int
+}
+
+func (d *deleteCounter) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodDelete {
+		d.mu.Lock()
+		d.sent++
+		d.active++
+		if d.active > d.maxActive {
+			d.maxActive = d.active
+		}
+		d.mu.Unlock()
+		defer func() {
+			d.mu.Lock()
+			d.active--
+			d.mu.Unlock()
+		}()
+	}
+	return d.RoundTripper.RoundTrip(req)
+}
+
 // TestConcurrentLogoutUnresponsiveService verifies that WithContext copies
 // serialize Logout, so each call against an unresponsive service gets its
 // own timeout and issues its own DELETE. The session is kept, so a later
-// Logout can retry.
+// Logout can retry. The DELETEs are counted in the client, because the
+// service may notice that the first one was abandoned only after it has
+// received the second.
 func TestConcurrentLogoutUnresponsiveService(t *testing.T) {
-	release := make(chan struct{})
-	var mu sync.Mutex
-	var intervals [][2]time.Time
-	handlerDone := make(chan struct{}, 4)
-	ts, reset, methods := recordingServer(func(r *http.Request) {
-		start := time.Now()
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-		mu.Lock()
-		intervals = append(intervals, [2]time.Time{start, time.Now()})
-		mu.Unlock()
-		handlerDone <- struct{}{}
-	})
-	defer ts.Close()
-	defer close(release)
+	// With one slot the request semaphore also keeps the DELETEs apart, but
+	// a Logout waiting for it would use up its timeout. With two slots only
+	// Logout itself keeps them apart.
+	for _, maxRequests := range []int64{1, 2} {
+		t.Run(fmt.Sprintf("MaxConcurrentRequests=%d", maxRequests), func(t *testing.T) {
+			release := make(chan struct{})
+			ts, _, _ := recordingServer(func(r *http.Request) {
+				select {
+				case <-release:
+				case <-r.Context().Done():
+				}
+			})
+			defer ts.Close()
+			defer close(release)
 
-	// logoutTimeout is a package-level variable; this test must not use
-	// t.Parallel, and neither may any other test that reads it.
-	defer func(d time.Duration) { logoutTimeout = d }(logoutTimeout)
-	logoutTimeout = 50 * time.Millisecond
+			// logoutTimeout is a package-level variable; this test must not use
+			// t.Parallel, and neither may any other test that reads it.
+			defer func(d time.Duration) { logoutTimeout = d }(logoutTimeout)
+			logoutTimeout = 50 * time.Millisecond
 
-	client, err := Connect(ClientConfig{
-		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
-	})
-	if err != nil {
-		t.Fatalf("connect failed: %v", err)
-	}
-	reset()
+			deletes := &deleteCounter{RoundTripper: ts.Client().Transport}
+			client, err := Connect(ClientConfig{
+				Endpoint: ts.URL, Username: "user", Password: "pass",
+				HTTPClient: &http.Client{Transport: deletes}, MaxConcurrentRequests: maxRequests,
+			})
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
 
-	var wg sync.WaitGroup
-	for _, c := range []*APIClient{client, client.WithContext(context.Background())} {
-		wg.Add(1)
-		go func(c *APIClient) {
-			defer wg.Done()
-			c.Logout()
-		}(c)
-	}
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("Logout did not return for an unresponsive service")
-	}
+			var wg sync.WaitGroup
+			for _, c := range []*APIClient{client, client.WithContext(context.Background())} {
+				wg.Add(1)
+				go func(c *APIClient) {
+					defer wg.Done()
+					c.Logout()
+				}(c)
+			}
+			done := make(chan struct{})
+			go func() {
+				wg.Wait()
+				close(done)
+			}()
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("Logout did not return for an unresponsive service")
+			}
 
-	deletes := methods(http.MethodDelete)
-	if len(deletes) != 2 {
-		t.Fatalf("expected one DELETE per Logout, got %v", deletes)
-	}
-	for i := 0; i < len(deletes); i++ {
-		select {
-		case <-handlerDone:
-		case <-time.After(2 * time.Second):
-			t.Fatal("DELETE handler did not finish after Logout returned")
-		}
-	}
-	mu.Lock()
-	got := append([][2]time.Time(nil), intervals...)
-	mu.Unlock()
-	if len(got) != 2 {
-		t.Fatalf("expected two DELETE attempts, got %d", len(got))
-	}
-	first, second := got[0], got[1]
-	if first[0].After(second[0]) {
-		first, second = second, first
-	}
-	if second[0].Before(first[1]) {
-		t.Errorf("Logout DELETE attempts overlapped; expected them to run one at a time")
-	}
-	if _, err := client.GetSession(); err != nil {
-		t.Errorf("expected the session to be kept after a Logout timeout: %v", err)
+			deletes.mu.Lock()
+			defer deletes.mu.Unlock()
+			if deletes.sent != 2 {
+				t.Errorf("expected one DELETE per Logout, got %d", deletes.sent)
+			}
+			if deletes.maxActive != 1 {
+				t.Errorf("expected the DELETEs to run one at a time, got %d at once", deletes.maxActive)
+			}
+			if _, err := client.GetSession(); err != nil {
+				t.Errorf("expected the session to be kept after a Logout timeout: %v", err)
+			}
+		})
 	}
 }
 
@@ -1281,5 +1296,376 @@ func TestConnectDefaultTLSHandshakeTimeout(t *testing.T) {
 				t.Errorf("TLSHandshakeTimeout = %v, want %v", transport.TLSHandshakeTimeout, tc.want)
 			}
 		})
+	}
+}
+
+func newDumpServer() *httptest.Server {
+	return httptest.NewServer(sessionHandler)
+}
+
+func dumpGet(t *testing.T, c *APIClient) {
+	t.Helper()
+	resp, err := c.Get("/redfish/v1/Systems")
+	if err != nil {
+		t.Errorf("get failed: %v", err)
+		return
+	}
+	schemas.DeferredCleanupHTTPResponse(resp)
+}
+
+// TestDumpWriterConcurrentRequests verifies that requests made from several
+// goroutines, through WithContext copies and through a CloneWithSession
+// client, can share one dump writer that is not safe for concurrent use, and
+// that no dump is lost or mixed.
+func TestDumpWriterConcurrentRequests(t *testing.T) {
+	ts := newDumpServer()
+	defer ts.Close()
+
+	var dump bytes.Buffer
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", BasicAuth: true,
+		HTTPClient: ts.Client(), DumpWriter: &dump, MaxConcurrentRequests: 8,
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	clone, err := client.CloneWithSession()
+	if err != nil {
+		t.Fatalf("clone failed: %v", err)
+	}
+	defer clone.Logout()
+	dump.Reset()
+
+	const workers, requests = 8, 20
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			c := client.WithContext(context.Background())
+			if i%2 == 1 {
+				c = clone.WithContext(context.Background())
+			}
+			for j := 0; j < requests; j++ {
+				dumpGet(t, c)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if got, want := strings.Count(dump.String(), "GET /redfish/v1/Systems HTTP/1.1"), workers*requests; got != want {
+		t.Errorf("expected %d request dumps, got %d", want, got)
+	}
+	if got, want := strings.Count(dump.String(), "HTTP/1.1 200 OK"), workers*requests; got != want {
+		t.Errorf("expected %d response dumps, got %d", want, got)
+	}
+}
+
+// TestSetDumpWriterConcurrentWithRequests verifies that the dump writer can
+// be replaced on the client and on its copies while requests are in flight
+// on the client, its WithContext copies and a CloneWithSession client.
+func TestSetDumpWriterConcurrentWithRequests(t *testing.T) {
+	ts := newDumpServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", BasicAuth: true,
+		HTTPClient: ts.Client(), MaxConcurrentRequests: 4,
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	clone, err := client.CloneWithSession()
+	if err != nil {
+		t.Fatalf("clone failed: %v", err)
+	}
+	defer clone.Logout()
+
+	clients := []*APIClient{client, client.WithContext(context.Background()), clone}
+	var wg sync.WaitGroup
+	for _, c := range clients {
+		wg.Add(1)
+		go func(c *APIClient) {
+			defer wg.Done()
+			for j := 0; j < 30; j++ {
+				dumpGet(t, c)
+			}
+		}(c)
+	}
+	for _, c := range []*APIClient{client, clone} {
+		wg.Add(1)
+		go func(c *APIClient) {
+			defer wg.Done()
+			for j := 0; j < 30; j++ {
+				if j%2 == 0 {
+					c.SetDumpWriter(io.Discard)
+				} else {
+					c.SetDumpWriter(nil)
+				}
+			}
+		}(c)
+	}
+	wg.Wait()
+}
+
+// TestSetDumpWriterConcurrentWithCopies verifies that the dump writer can be
+// replaced while WithContext and CloneWithSession copy the client.
+func TestSetDumpWriterConcurrentWithCopies(t *testing.T) {
+	ts := newDumpServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", BasicAuth: true,
+		HTTPClient: ts.Client(), MaxConcurrentRequests: 4,
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 50; j++ {
+			if j%2 == 0 {
+				client.SetDumpWriter(io.Discard)
+			} else {
+				client.SetDumpWriter(nil)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 50; j++ {
+			dumpGet(t, client.WithContext(context.Background()))
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 10; j++ {
+			clone, err := client.CloneWithSession()
+			if err != nil {
+				t.Errorf("clone failed: %v", err)
+				return
+			}
+			clone.Logout()
+		}
+	}()
+	wg.Wait()
+}
+
+// writerFunc makes an io.Writer from a function.
+type writerFunc func(p []byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// failDumps returns a dump writer that fails with err for each dump that
+// starts with prefix: a method for requests, "HTTP/" for responses.
+func failDumps(prefix string, err error) io.Writer {
+	return writerFunc(func(p []byte) (int, error) {
+		if bytes.HasPrefix(p, []byte(prefix)) {
+			return 0, err
+		}
+		return len(p), nil
+	})
+}
+
+// TestRequestDumpErrorIsReturned verifies that a request whose dump cannot be
+// written fails with the writer's error and is not sent to the service.
+func TestRequestDumpErrorIsReturned(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: ts.URL, HTTPClient: ts.Client()})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	errSink := errors.New("sink closed")
+	client.SetDumpWriter(failDumps("GET ", errSink))
+	resp, err := client.Get("/redfish/v1/Systems")
+	schemas.DeferredCleanupHTTPResponse(resp)
+	if !errors.Is(err, errSink) {
+		t.Errorf("expected the writer error to be wrapped, got %v", err)
+	}
+	if got := methods(http.MethodGet); len(got) != 0 {
+		t.Errorf("expected the request not to be sent, got %v", got)
+	}
+}
+
+// TestResponseDumpErrorKeepsResult verifies that a response dump that cannot
+// be written does not hide the outcome of a request the service has already
+// processed.
+func TestResponseDumpErrorKeepsResult(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/redfish/v1/Systems/1/Actions/ComputerSystem.Reset":
+			w.Header().Set("Location", "/redfish/v1/TaskService/Tasks/7")
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, `{"Id":"7"}`)
+		case "/redfish/v1/Missing":
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":`+errMsg+`}`)
+		default:
+			sessionHandler(w, r)
+		}
+	}))
+	defer ts.Close()
+
+	// Connect logs in, so this also covers the response that carries the
+	// session token.
+	client, err := Connect(ClientConfig{
+		Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+		DumpWriter: failDumps("HTTP/", errors.New("sink closed")),
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	if session, err := client.GetSession(); err != nil || session.Token != "token" {
+		t.Errorf("expected the session token to be kept, got %v, error %v", session, err)
+	}
+
+	resp, err := client.Post("/redfish/v1/Systems/1/Actions/ComputerSystem.Reset", map[string]string{"ResetType": "On"})
+	if err != nil {
+		t.Fatalf("expected the accepted POST to succeed, got %v", err)
+	}
+	defer schemas.DeferredCleanupHTTPResponse(resp)
+	if got := resp.Header.Get("Location"); got != "/redfish/v1/TaskService/Tasks/7" {
+		t.Errorf("unexpected Location %q", got)
+	}
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != `{"Id":"7"}` {
+		t.Errorf("unexpected body %q, error %v", body, err)
+	}
+
+	resp, err = client.Get("/redfish/v1/Missing")
+	schemas.DeferredCleanupHTTPResponse(resp)
+	var rfErr *schemas.Error
+	if !errors.As(err, &rfErr) || rfErr.HTTPReturnedStatusCode != http.StatusNotFound {
+		t.Errorf("expected the 404 to be returned, got %v", err)
+	}
+}
+
+// TestLogoutWithFailingDumpWriter verifies that a dump writer that fails, such
+// as a file closed before a deferred Logout, does not leave the session open
+// on the service or its token in the client.
+func TestLogoutWithFailingDumpWriter(t *testing.T) {
+	for _, tc := range []struct{ name, prefix string }{
+		{"request dump", "DELETE "},
+		{"response dump", "HTTP/"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, _, methods := recordingServer(nil)
+			defer ts.Close()
+
+			client, err := Connect(ClientConfig{
+				Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+			})
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+			client.SetDumpWriter(failDumps(tc.prefix, errors.New("sink closed")))
+
+			client.Logout()
+
+			got := methods(http.MethodDelete)
+			if len(got) != 1 || got[0] != "DELETE /redfish/v1/SessionService/Sessions/1" {
+				t.Errorf("expected one DELETE of the session, got %v", got)
+			}
+			if _, err := client.GetSession(); err == nil {
+				t.Error("expected the session to be cleared")
+			}
+		})
+	}
+}
+
+// TestBlockedDumpWriter verifies that a dump writer that blocks holds up only
+// the requests that are dumped to it: the client can still be copied, given
+// another writer, and used through a copy that has no writer.
+func TestBlockedDumpWriter(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		call func(client, noDump *APIClient)
+	}{
+		{"WithContext", func(client, _ *APIClient) { client.WithContext(context.Background()) }},
+		{"SetDumpWriter", func(client, _ *APIClient) { client.SetDumpWriter(nil) }},
+		{"request without a dump writer", func(_, noDump *APIClient) { dumpGet(t, noDump) }},
+		{"Logout without a dump writer", func(_, noDump *APIClient) { noDump.Logout() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts := newDumpServer()
+			defer ts.Close()
+
+			client, err := Connect(ClientConfig{
+				Endpoint: ts.URL, Username: "user", Password: "pass", HTTPClient: ts.Client(),
+			})
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+			noDump := client.WithContext(context.Background())
+
+			var once sync.Once
+			blocked, release := make(chan struct{}), make(chan struct{})
+			client.SetDumpWriter(writerFunc(func(p []byte) (int, error) {
+				once.Do(func() { close(blocked) })
+				<-release
+				return len(p), nil
+			}))
+
+			var wg sync.WaitGroup
+			defer wg.Wait()
+			defer close(release)
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				dumpGet(t, client)
+			}()
+			<-blocked
+
+			done := make(chan struct{})
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer close(done)
+				tc.call(client, noDump)
+			}()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Error("blocked by a dump writer it does not use")
+			}
+		})
+	}
+}
+
+// TestDumpWriterRemovesItself verifies that a dump writer can replace itself
+// from inside Write, for example to stop after a number of dumps.
+func TestDumpWriterRemovesItself(t *testing.T) {
+	ts := newDumpServer()
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: ts.URL, HTTPClient: ts.Client()})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	var dumps atomic.Int32
+	client.SetDumpWriter(writerFunc(func(p []byte) (int, error) {
+		dumps.Add(1)
+		client.SetDumpWriter(nil)
+		return len(p), nil
+	}))
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		dumpGet(t, client)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request did not return after the dump writer removed itself")
+	}
+	if got := dumps.Load(); got != 1 {
+		t.Errorf("expected only the request dump to be written, got %d dumps", got)
 	}
 }
