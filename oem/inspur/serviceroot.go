@@ -14,7 +14,7 @@ import (
 type ServiceRoot struct {
 	gofish.Service
 
-	ODataType       string
+	OEMODataType    string
 	Manufacturer    string
 	Model           string
 	SerialNumber    string
@@ -69,7 +69,7 @@ func FromServiceRoot(sr *gofish.Service) (*ServiceRoot, error) {
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.Manufacturer = oem.Manufacturer
 	out.Model = oem.Model
 	out.SerialNumber = oem.SerialNumber

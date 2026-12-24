@@ -6,6 +6,8 @@ package inspur
 
 import (
 	"encoding/json"
+	"net/http"
+	"strings"
 	"testing"
 
 	"github.com/stmcginnis/gofish/schemas"
@@ -169,6 +171,56 @@ func TestFromThermalKaytus(t *testing.T) {
 	fan := got.Fans[0]
 	if fan.SpeedRatio != 51 || fan.SpeedRatioUnit != "Percent" {
 		t.Errorf("unexpected Kaytus fan: %+v", fan)
+	}
+}
+
+// TestThermalUpdateFans checks that a change to a wrapped fan is sent, and that
+// nothing is sent when no fan changed.
+func TestThermalUpdateFans(t *testing.T) {
+	load := func(t *testing.T, body string) (*Thermal, *schemas.TestClient) {
+		t.Helper()
+		var th schemas.Thermal
+		if err := json.Unmarshal([]byte(body), &th); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		client := &schemas.TestClient{}
+		th.SetClient(client)
+		got, err := FromThermal(&th)
+		if err != nil {
+			t.Fatalf("FromThermal: %v", err)
+		}
+		return got, client
+	}
+
+	t.Run("changed fan", func(t *testing.T) {
+		got, client := load(t, m6ThermalBody)
+		got.Fans[0].IndicatorLED = schemas.LitIndicatorLED
+		if err := got.Update(); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		calls := client.CapturedCalls()
+		if len(calls) != 1 || calls[0].Action != http.MethodPatch || calls[0].URL != "/redfish/v1/Chassis/1/Thermal" {
+			t.Fatalf("expected one PATCH of the Thermal resource, got %+v", calls)
+		}
+		if !strings.Contains(calls[0].Payload, "Fans") || !strings.Contains(calls[0].Payload, "IndicatorLED:Lit") {
+			t.Errorf("payload does not have the change: %s", calls[0].Payload)
+		}
+	})
+
+	for name, body := range map[string]string{
+		"unchanged fans": m6ThermalBody,
+		"no fans":        `{"@odata.id": "/redfish/v1/Chassis/1/Thermal"}`,
+		"empty fans":     `{"@odata.id": "/redfish/v1/Chassis/1/Thermal", "Fans": []}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, client := load(t, body)
+			if err := got.Update(); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if calls := client.CapturedCalls(); len(calls) != 0 {
+				t.Errorf("expected no calls, got %+v", calls)
+			}
+		})
 	}
 }
 

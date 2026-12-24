@@ -42,7 +42,7 @@ type Storage struct {
 type StorageController struct {
 	schemas.StorageController
 
-	ODataType               string
+	OEMODataType            string
 	RaidPartVersion         *RaidPartVersion
 	MaxRateParam            *MaxRateParam
 	JBOD                    *string
@@ -52,7 +52,7 @@ type StorageController struct {
 	BBUState                string
 	Bdf                     string
 	ControllerMode          string
-	Description             string
+	OEMDescription          string
 	HardwareRevision        string
 	JBODConfig              string
 	LDOptimalCount          int
@@ -142,7 +142,7 @@ func FromStorageController(sc *schemas.StorageController) (*StorageController, e
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.RaidPartVersion = oem.RaidPartVersion
 	out.MaxRateParam = oem.MaxRateParam
 	out.JBOD = oem.JBOD
@@ -152,7 +152,7 @@ func FromStorageController(sc *schemas.StorageController) (*StorageController, e
 	out.BBUState = oem.BBUState
 	out.Bdf = oem.Bdf
 	out.ControllerMode = oem.ControllerMode
-	out.Description = oem.Description
+	out.OEMDescription = oem.Description
 	out.HardwareRevision = oem.HardwareRevision
 	out.JBODConfig = oem.JBODConfig
 	out.LDOptimalCount = oem.LDOptimalCount

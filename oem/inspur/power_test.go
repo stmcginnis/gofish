@@ -138,6 +138,44 @@ const kaytusPowerBody = `{
 	]
 }`
 
+func assertReading(t *testing.T, name string, got *float64, want float64) {
+	t.Helper()
+	if got == nil {
+		t.Errorf("got %s=nil, want %v", name, want)
+	} else if *got != want {
+		t.Errorf("got %s=%v, want %v", name, *got, want)
+	}
+}
+
+// TestFromPowerMissingReadings checks that a power supply with text in place of
+// a reading does not hide the rest of the Power resource. The payload is the
+// Inspur M6 shape with made-up "NA" and blank readings.
+func TestFromPowerMissingReadings(t *testing.T) {
+	var p schemas.Power
+	if err := json.Unmarshal([]byte(`{
+		"@odata.id": "/redfish/v1/Chassis/1/Power",
+		"Oem": {"Public": {"TotalPower": 444}},
+		"PowerSupplies": [
+			{"MemberId": "0", "Oem": {"OutputVolt": "NA", "InputCurrent": "", "InputPower": null}},
+			{"MemberId": "1", "Oem": {"OutputVolt": "0.00", "Public": {"SlotNumber": 1}}}
+		]
+	}`), &p); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	got, err := FromPower(&p)
+	if err != nil {
+		t.Fatalf("FromPower: %v", err)
+	}
+	if got.TotalPower != 444 || len(got.PowerSupplies) != 2 {
+		t.Fatalf("got total=%d and %d PSUs, want 444 and 2", got.TotalPower, len(got.PowerSupplies))
+	}
+	bad := got.PowerSupplies[0]
+	if bad.OutputVolt != nil || bad.InputCurrent != nil || bad.InputPower != nil || bad.SlotNumber != nil {
+		t.Errorf("expected nil for missing readings: %+v", bad)
+	}
+	assertReading(t, "OutputVolt", got.PowerSupplies[1].OutputVolt, 0)
+}
+
 func TestFromPowerM6(t *testing.T) {
 	var p schemas.Power
 	if err := json.Unmarshal([]byte(m6PowerBody), &p); err != nil {
@@ -157,11 +195,15 @@ func TestFromPowerM6(t *testing.T) {
 	if psu.WorkMode != "Normal" || psu.StatusWord != "0x0000: Normal" {
 		t.Errorf("unexpected PSU status: mode=%q word=%q", psu.WorkMode, psu.StatusWord)
 	}
-	if psu.OutputVolt != 12.20 || psu.InputCurrent != 0.97 || psu.OutputCurrent != 16.78 || psu.Temperature != 54 {
-		t.Errorf("unexpected PSU numbers: volt=%v inCur=%v outCur=%v temp=%v", psu.OutputVolt, psu.InputCurrent, psu.OutputCurrent, psu.Temperature)
+	assertReading(t, "OutputVolt", psu.OutputVolt, 12.20)
+	assertReading(t, "InputCurrent", psu.InputCurrent, 0.97)
+	assertReading(t, "OutputCurrent", psu.OutputCurrent, 16.78)
+	assertReading(t, "Temperature", psu.Temperature, 54)
+	if psu.EnvironmentTemperature != nil || psu.PrimarySideTemperature != nil || psu.SecondarySideTemperature != nil {
+		t.Errorf("expected nil for readings M6 does not send: %+v", psu)
 	}
-	if psu.SlotNumber != 0 {
-		t.Errorf("got SlotNumber=%d, want 0", psu.SlotNumber)
+	if psu.SlotNumber == nil || *psu.SlotNumber != 0 {
+		t.Errorf("got SlotNumber=%v, want 0", psu.SlotNumber)
 	}
 }
 
@@ -178,8 +220,10 @@ func TestFromPowerM7(t *testing.T) {
 		t.Errorf("unexpected M7 power: total=%d warn=%v", got.TotalPower, got.WarningThreshold)
 	}
 	psu := got.PowerSupplies[0]
-	if psu.OutputVolt != 12.140625 || psu.SlotNumber != 1 || psu.InputPower != 317 {
-		t.Errorf("unexpected M7 PSU: volt=%v slot=%d inPow=%v", psu.OutputVolt, psu.SlotNumber, psu.InputPower)
+	assertReading(t, "OutputVolt", psu.OutputVolt, 12.140625)
+	assertReading(t, "InputPower", psu.InputPower, 317)
+	if psu.SlotNumber == nil || *psu.SlotNumber != 1 {
+		t.Errorf("got SlotNumber=%v, want 1", psu.SlotNumber)
 	}
 }
 
@@ -202,9 +246,12 @@ func TestFromPowerKaytus(t *testing.T) {
 		t.Errorf("expected RetainThreshold=true, got %v", got.RetainThreshold)
 	}
 	psu := got.PowerSupplies[0]
-	if psu.Protocol != "PMBus" || psu.EnvironmentTemperature != 41 || psu.PrimarySideTemperature != 51 || psu.SecondarySideTemperature != 50 {
-		t.Errorf("unexpected Kaytus PSU: %+v", psu)
+	if psu.Protocol != "PMBus" {
+		t.Errorf("got Protocol=%q, want PMBus", psu.Protocol)
 	}
+	assertReading(t, "EnvironmentTemperature", psu.EnvironmentTemperature, 41)
+	assertReading(t, "PrimarySideTemperature", psu.PrimarySideTemperature, 51)
+	assertReading(t, "SecondarySideTemperature", psu.SecondarySideTemperature, 50)
 }
 
 func TestFromPowerEdgeCases(t *testing.T) {

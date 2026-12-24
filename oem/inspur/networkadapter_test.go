@@ -107,8 +107,8 @@ func TestFromNetworkAdapter(t *testing.T) {
 		if len(got.NetworkTechnology) != 1 || got.NetworkTechnology[0] != "Ethernet" {
 			t.Errorf("got NetworkTechnology=%v", got.NetworkTechnology)
 		}
-		if got.SlotNumber == nil || *got.SlotNumber != 21 || len(got.NetworkPorts) != 2 {
-			t.Errorf("unexpected slot/ports: slot=%v ports=%v", got.SlotNumber, got.NetworkPorts)
+		if got.SlotNumber == nil || *got.SlotNumber != 21 || len(got.OEMNetworkPorts) != 2 {
+			t.Errorf("unexpected slot/ports: slot=%v ports=%v", got.SlotNumber, got.OEMNetworkPorts)
 		}
 	})
 
@@ -141,8 +141,8 @@ func TestFromNetworkAdapter(t *testing.T) {
 		if got.FirmwareVersion != "26.42.1000" || got.MaxLinkSpeed != "GEN4" || got.State != "Enabled" {
 			t.Errorf("unexpected Kaytus adapter: fw=%q max=%q state=%q", got.FirmwareVersion, got.MaxLinkSpeed, got.State)
 		}
-		if got.SlotNumber == nil || *got.SlotNumber != 158 || len(got.NetworkPorts) != 2 {
-			t.Errorf("unexpected slot/ports: slot=%v ports=%v", got.SlotNumber, got.NetworkPorts)
+		if got.SlotNumber == nil || *got.SlotNumber != 158 || len(got.OEMNetworkPorts) != 2 {
+			t.Errorf("unexpected slot/ports: slot=%v ports=%v", got.SlotNumber, got.OEMNetworkPorts)
 		}
 	})
 

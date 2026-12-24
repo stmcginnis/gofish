@@ -14,13 +14,16 @@ import (
 // Namespace is the Redfish OEM key used by Inspur and Kaytus BMCs.
 const Namespace = "Public"
 
-// Number decodes a JSON number or a numeric string.
+// optionalNumber decodes a JSON number or a numeric string.
 // Inspur M6 BMCs encode several numeric PSU readings as strings while M7 and
-// Kaytus BMCs encode them as JSON numbers.
-type Number float64
+// Kaytus BMCs encode them as JSON numbers. A null or a string that is not a
+// number, such as "" or "NA", means there is no reading and leaves value as is.
+type optionalNumber struct {
+	value *float64
+}
 
-// UnmarshalJSON implements json.Unmarshaler for Number.
-func (n *Number) UnmarshalJSON(b []byte) error {
+// UnmarshalJSON implements json.Unmarshaler for optionalNumber.
+func (n *optionalNumber) UnmarshalJSON(b []byte) error {
 	b = bytes.TrimSpace(b)
 	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
 		return nil
@@ -32,17 +35,9 @@ func (n *Number) UnmarshalJSON(b []byte) error {
 			return err
 		}
 
-		s = strings.TrimSpace(s)
-		if s == "" {
-			return nil
+		if f, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+			n.value = &f
 		}
-
-		f, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			return err
-		}
-
-		*n = Number(f)
 		return nil
 	}
 
@@ -51,13 +46,14 @@ func (n *Number) UnmarshalJSON(b []byte) error {
 		return err
 	}
 
-	*n = Number(f)
+	n.value = &f
 	return nil
 }
 
 // StringList decodes either a single JSON string or a JSON array of strings.
 // Inspur M6 and M7/Kaytus differ between scalar and array representations for
-// fields such as Drive VolumeName and NetworkAdapter NetworkTechnology.
+// fields such as Drive VolumeName and NetworkAdapter NetworkTechnology. A blank
+// string decodes as an empty list.
 type StringList []string
 
 // UnmarshalJSON implements json.Unmarshaler for StringList.
@@ -80,6 +76,11 @@ func (s *StringList) UnmarshalJSON(b []byte) error {
 	var single string
 	if err := json.Unmarshal(b, &single); err != nil {
 		return err
+	}
+
+	if strings.TrimSpace(single) == "" {
+		*s = nil
+		return nil
 	}
 
 	*s = StringList{single}

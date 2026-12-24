@@ -18,7 +18,7 @@ type Power struct {
 
 	PowerSupplies []PowerSupply
 
-	ODataType                  string
+	OEMODataType               string
 	CurrentCPUPowerWatts       int
 	CurrentMemoryPowerWatts    int
 	CurrentFANPowerWatts       int
@@ -37,23 +37,24 @@ type Power struct {
 	Status                     schemas.Status
 }
 
-// PowerSupply extends schemas.PowerSupply with Inspur/Kaytus OEM fields.
+// PowerSupply extends schemas.PowerSupply with Inspur/Kaytus OEM fields. A
+// reading is nil when the BMC does not send it or sends text such as "NA".
 type PowerSupply struct {
 	schemas.PowerSupply
 
-	ODataType                string
-	SlotNumber               int
+	OEMODataType             string
+	SlotNumber               *int
 	WorkMode                 string
 	StatusWord               string
-	Temperature              Number
-	InputPower               Number
-	OutputVolt               Number
-	InputCurrent             Number
-	OutputCurrent            Number
-	InputAmperage            Number
-	EnvironmentTemperature   Number
-	PrimarySideTemperature   Number
-	SecondarySideTemperature Number
+	Temperature              *float64
+	InputPower               *float64
+	OutputVolt               *float64
+	InputCurrent             *float64
+	OutputCurrent            *float64
+	InputAmperage            *float64
+	EnvironmentTemperature   *float64
+	PrimarySideTemperature   *float64
+	SecondarySideTemperature *float64
 	Protocol                 string
 }
 
@@ -91,7 +92,7 @@ func FromPower(power *schemas.Power) (*Power, error) {
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.CurrentCPUPowerWatts = oem.CurrentCPUPowerWatts
 	out.CurrentMemoryPowerWatts = oem.CurrentMemoryPowerWatts
 	out.CurrentFANPowerWatts = oem.CurrentFANPowerWatts
@@ -123,20 +124,20 @@ func FromPower(power *schemas.Power) (*Power, error) {
 }
 
 type powerSupplyOEMFields struct {
-	ODataType                string `json:"@odata.type"`
-	SlotNumber               int    `json:"SlotNumber"`
-	WorkMode                 string `json:"WorkMode"`
-	StatusWord               string `json:"StatusWord"`
-	Temperature              Number `json:"Temperature"`
-	InputPower               Number `json:"InputPower"`
-	OutputVolt               Number `json:"OutputVolt"`
-	InputCurrent             Number `json:"InputCurrent"`
-	OutputCurrent            Number `json:"OutputCurrent"`
-	InputAmperage            Number `json:"InputAmperage"`
-	EnvironmentTemperature   Number `json:"EnvironmentTemperature"`
-	PrimarySideTemperature   Number `json:"PrimarySideTemperature"`
-	SecondarySideTemperature Number `json:"SecondarySideTemperature"`
-	Protocol                 string `json:"Protocol"`
+	ODataType                string         `json:"@odata.type"`
+	SlotNumber               *int           `json:"SlotNumber"`
+	WorkMode                 string         `json:"WorkMode"`
+	StatusWord               string         `json:"StatusWord"`
+	Temperature              optionalNumber `json:"Temperature"`
+	InputPower               optionalNumber `json:"InputPower"`
+	OutputVolt               optionalNumber `json:"OutputVolt"`
+	InputCurrent             optionalNumber `json:"InputCurrent"`
+	OutputCurrent            optionalNumber `json:"OutputCurrent"`
+	InputAmperage            optionalNumber `json:"InputAmperage"`
+	EnvironmentTemperature   optionalNumber `json:"EnvironmentTemperature"`
+	PrimarySideTemperature   optionalNumber `json:"PrimarySideTemperature"`
+	SecondarySideTemperature optionalNumber `json:"SecondarySideTemperature"`
+	Protocol                 string         `json:"Protocol"`
 }
 
 // FromPowerSupply converts a standard PowerSupply object to the OEM implementation.
@@ -169,19 +170,19 @@ func FromPowerSupply(ps *schemas.PowerSupply) (*PowerSupply, error) {
 			}
 		}
 
-		out.ODataType = fields.ODataType
+		out.OEMODataType = fields.ODataType
 		out.SlotNumber = fields.SlotNumber
 		out.WorkMode = fields.WorkMode
 		out.StatusWord = fields.StatusWord
-		out.Temperature = fields.Temperature
-		out.InputPower = fields.InputPower
-		out.OutputVolt = fields.OutputVolt
-		out.InputCurrent = fields.InputCurrent
-		out.OutputCurrent = fields.OutputCurrent
-		out.InputAmperage = fields.InputAmperage
-		out.EnvironmentTemperature = fields.EnvironmentTemperature
-		out.PrimarySideTemperature = fields.PrimarySideTemperature
-		out.SecondarySideTemperature = fields.SecondarySideTemperature
+		out.Temperature = fields.Temperature.value
+		out.InputPower = fields.InputPower.value
+		out.OutputVolt = fields.OutputVolt.value
+		out.InputCurrent = fields.InputCurrent.value
+		out.OutputCurrent = fields.OutputCurrent.value
+		out.InputAmperage = fields.InputAmperage.value
+		out.EnvironmentTemperature = fields.EnvironmentTemperature.value
+		out.PrimarySideTemperature = fields.PrimarySideTemperature.value
+		out.SecondarySideTemperature = fields.SecondarySideTemperature.value
 		out.Protocol = fields.Protocol
 	}
 

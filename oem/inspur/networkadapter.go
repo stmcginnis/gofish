@@ -11,10 +11,12 @@ import (
 )
 
 // NetworkAdapter extends schemas.NetworkAdapter with Inspur/Kaytus OEM fields.
+// OEMNetworkPorts holds the port URIs from the OEM section; the NetworkPorts
+// method still fetches the standard ports.
 type NetworkAdapter struct {
 	schemas.NetworkAdapter
 
-	ODataType         string
+	OEMODataType      string
 	State             string
 	CardManufacturer  string
 	CardModel         string
@@ -27,7 +29,7 @@ type NetworkAdapter struct {
 	Position          string
 	DeviceLocator     string
 	SlotNumber        *int
-	NetworkPorts      []string
+	OEMNetworkPorts   []string
 }
 
 // FromNetworkAdapter converts a standard NetworkAdapter object to the OEM implementation.
@@ -61,7 +63,7 @@ func FromNetworkAdapter(adapter *schemas.NetworkAdapter) (*NetworkAdapter, error
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.State = oem.State
 	out.CardManufacturer = oem.CardManufacturer
 	out.CardModel = oem.CardModel
@@ -75,9 +77,9 @@ func FromNetworkAdapter(adapter *schemas.NetworkAdapter) (*NetworkAdapter, error
 	out.DeviceLocator = oem.DeviceLocator
 	out.SlotNumber = oem.SlotNumber
 	if len(oem.NetworkPorts) > 0 {
-		out.NetworkPorts = make([]string, 0, len(oem.NetworkPorts))
+		out.OEMNetworkPorts = make([]string, 0, len(oem.NetworkPorts))
 		for i := range oem.NetworkPorts {
-			out.NetworkPorts = append(out.NetworkPorts, oem.NetworkPorts[i].ODataID)
+			out.OEMNetworkPorts = append(out.OEMNetworkPorts, oem.NetworkPorts[i].ODataID)
 		}
 	}
 

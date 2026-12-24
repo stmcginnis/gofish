@@ -15,23 +15,23 @@ import (
 type Drive struct {
 	schemas.Drive
 
-	ODataType             string
+	OEMODataType          string
 	Temperature           *int
 	Slot                  *int
 	RaidName              string
 	VolumeName            StringList
-	Volumes               []string
+	OEMVolumes            []string
 	PredictFailureAnalyze string
 	MediaPatrol           string
 	Configuration         string
-	FirmwareVersion       string
+	OEMFirmwareVersion    string
 	RebuildLED            *string
 	Interface             *string
 	FWState               *string
 	TimeLeft              *string
 	CapableSpeed          string
 	NegotiatedSpeed       string
-	Location              string
+	OEMLocation           string
 	RawID                 string
 	RawSize               string
 	ConnectorIndex        *int
@@ -87,23 +87,23 @@ func FromDrive(drive *schemas.Drive) (*Drive, error) {
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.Temperature = oem.Temperature
 	out.Slot = oem.Slot
 	out.RaidName = oem.RaidName
 	out.VolumeName = oem.VolumeName
-	out.Volumes = oem.Volumes
+	out.OEMVolumes = oem.Volumes
 	out.PredictFailureAnalyze = oem.PredictFailureAnalyze
 	out.MediaPatrol = oem.MediaPatrol
 	out.Configuration = oem.Configuration
-	out.FirmwareVersion = oem.FirmwareVersion
+	out.OEMFirmwareVersion = oem.FirmwareVersion
 	out.RebuildLED = oem.RebuildLED
 	out.Interface = oem.Interface
 	out.FWState = oem.FWState
 	out.TimeLeft = oem.TimeLeft
 	out.CapableSpeed = oem.CapableSpeed
 	out.NegotiatedSpeed = oem.NegotiatedSpeed
-	out.Location = oem.Location
+	out.OEMLocation = oem.Location
 	out.RawID = oem.RawID
 	out.RawSize = oem.RawSize
 	out.ConnectorIndex = oem.ConnectorIndex

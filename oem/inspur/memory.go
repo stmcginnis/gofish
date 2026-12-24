@@ -14,7 +14,7 @@ import (
 type Memory struct {
 	schemas.Memory
 
-	ODataType     string
+	OEMODataType  string
 	AssetTag      string
 	Voltage       *int
 	CertifyResult *int
@@ -45,7 +45,7 @@ func FromMemory(memory *schemas.Memory) (*Memory, error) {
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.AssetTag = oem.AssetTag
 	out.Voltage = oem.Voltage
 	out.CertifyResult = oem.CertifyResult

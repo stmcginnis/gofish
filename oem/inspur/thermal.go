@@ -43,7 +43,7 @@ type Thermal struct {
 
 	Fans []Fan
 
-	ODataType      string
+	OEMODataType   string
 	TempStatus     string
 	FanSummary     *FanSummary
 	FanControlMode string
@@ -51,11 +51,27 @@ type Thermal struct {
 	SmartCooling   *SmartCooling
 }
 
+// Update commits updates to this object's properties to the running system.
+// Fans hides the writable Fans of the embedded schemas.Thermal, so its standard
+// fields are copied back before the comparison. Without any fans the embedded
+// slice is left alone, because nil and empty slices compare as different.
+func (t *Thermal) Update() error {
+	if len(t.Fans) > 0 || len(t.Thermal.Fans) > 0 {
+		fans := make([]schemas.ThermalFan, 0, len(t.Fans))
+		for i := range t.Fans {
+			fans = append(fans, t.Fans[i].ThermalFan)
+		}
+		t.Thermal.Fans = fans
+	}
+
+	return t.Thermal.Update()
+}
+
 // Fan extends schemas.ThermalFan with Inspur/Kaytus OEM fields.
 type Fan struct {
 	schemas.ThermalFan
 
-	ODataType      string
+	OEMODataType   string
 	ControlMode    string
 	SpeedRatio     int
 	SpeedRatioUnit string
@@ -86,7 +102,7 @@ func FromThermal(thermal *schemas.Thermal) (*Thermal, error) {
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.TempStatus = oem.TempStatus
 	out.FanSummary = oem.FanSummary
 	out.FanControlMode = oem.FanControlMode
@@ -129,7 +145,7 @@ func FromFan(fan *schemas.ThermalFan) (*Fan, error) {
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.ControlMode = oem.ControlMode
 	out.SpeedRatio = oem.SpeedRatio
 	out.SpeedRatioUnit = oem.SpeedRatioUnit

@@ -39,7 +39,7 @@ type PowerButtonControl struct {
 type Chassis struct {
 	schemas.Chassis
 
-	ODataType           string
+	OEMODataType        string
 	DeviceMaxNum        DeviceMaxNum
 	DevicePresentNumber map[string]int
 	Mainboard           *Mainboard
@@ -84,7 +84,7 @@ func FromChassis(chassis *schemas.Chassis) (*Chassis, error) {
 		return nil, err
 	}
 
-	out.ODataType = oem.ODataType
+	out.OEMODataType = oem.ODataType
 	out.DeviceMaxNum = oem.DeviceMaxNum
 	out.DevicePresentNumber = oem.DevicePresentNumber
 	out.Mainboard = oem.Mainboard

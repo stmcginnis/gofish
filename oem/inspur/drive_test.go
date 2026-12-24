@@ -105,8 +105,8 @@ func TestFromDriveM6(t *testing.T) {
 	if got.Temperature == nil || *got.Temperature != 48 {
 		t.Errorf("got Temperature=%v, want 48", got.Temperature)
 	}
-	if got.RaidName != "PCIE1_RAID" || got.FirmwareVersion != "HXTB204Q" {
-		t.Errorf("unexpected fields: raid=%q fw=%q", got.RaidName, got.FirmwareVersion)
+	if got.RaidName != "PCIE1_RAID" || got.OEMFirmwareVersion != "HXTB204Q" {
+		t.Errorf("unexpected fields: raid=%q fw=%q", got.RaidName, got.OEMFirmwareVersion)
 	}
 	if len(got.VolumeName) != 1 || got.VolumeName[0] != "Logical Disk0" {
 		t.Errorf("got VolumeName=%v, want [Logical Disk0]", got.VolumeName)
@@ -154,8 +154,39 @@ func TestFromDriveKaytus(t *testing.T) {
 	if got.SMARTInfo != "/redfish/v1/Chassis/1/Drives/CPU0_PE0_R_Slot1_RAID_Disk_CN0:1:0/Oem/Public/SMARTInfo" {
 		t.Errorf("unexpected SMARTInfo link: %q", got.SMARTInfo)
 	}
+	if got.OEMLocation != "CN0:1:0" || len(got.OEMVolumes) != 1 || got.OEMVolumes[0] != "Microsemi10" {
+		t.Errorf("unexpected fields: location=%q volumes=%v", got.OEMLocation, got.OEMVolumes)
+	}
 	if got.ControllerLink != "1" || got.RawSize != "447.13 GB" {
 		t.Errorf("unexpected fields: controller=%q rawSize=%q", got.ControllerLink, got.RawSize)
+	}
+}
+
+// TestFromDriveKeepsStandardFields checks that the standard properties stay
+// readable on the wrapper when the OEM section has none of the same name.
+func TestFromDriveKeepsStandardFields(t *testing.T) {
+	var d schemas.Drive
+	if err := json.Unmarshal([]byte(`{
+		"@odata.id": "/redfish/v1/Chassis/1/Drives/Disk_0",
+		"@odata.type": "#Drive.v1_17_0.Drive",
+		"Id": "Disk_0",
+		"FirmwareVersion": "1.2.3",
+		"Oem": {"Public": {"RaidName": "RAID0", "VolumeName": ""}}
+	}`), &d); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	got, err := FromDrive(&d)
+	if err != nil {
+		t.Fatalf("FromDrive: %v", err)
+	}
+	if got.FirmwareVersion != "1.2.3" || got.ODataType != "#Drive.v1_17_0.Drive" {
+		t.Errorf("standard fields lost: fw=%q type=%q", got.FirmwareVersion, got.ODataType)
+	}
+	if got.OEMFirmwareVersion != "" || got.OEMODataType != "" {
+		t.Errorf("unexpected OEM fields: fw=%q type=%q", got.OEMFirmwareVersion, got.OEMODataType)
+	}
+	if len(got.VolumeName) != 0 {
+		t.Errorf("got VolumeName=%q, want no volumes", got.VolumeName)
 	}
 }
 
