@@ -702,7 +702,7 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	if err := c.acquireSemaphore(); err != nil {
 		return nil, err
 	}
-	resp, err := c.HTTPClient.Do(req)
+	resp, droppedTo, err := c.do(req)
 	c.releaseSemaphore()
 	if err != nil {
 		return nil, err
@@ -714,6 +714,13 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 			defer schemas.DeferredCleanupHTTPResponse(resp)
 			return nil, err
 		}
+	}
+
+	if droppedTo != "" {
+		// Do not read the body, the service may be slow to send it.
+		_ = resp.Body.Close()
+		return nil, schemas.ConstructError(resp.StatusCode, []byte(fmt.Sprintf(
+			"%s was redirected to %s and not repeated there, use that address as the endpoint", method, droppedTo)))
 	}
 
 	// A 304 Not Modified is the successful outcome of a conditional GET: the
@@ -735,6 +742,46 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	}
 
 	return resp, err
+}
+
+// do sends a request, but does not follow a redirect that drops a write.
+//
+// net/http follows a 301 or 302 to a write, such as a PATCH, with a GET. That
+// GET succeeds, which would hide that the write was not repeated. In that case
+// do returns the redirect itself, and droppedTo is the scheme and host it points
+// to. The rest of that URL is left out, as it may hold credentials. Other
+// redirects are followed: a 307 or 308 keeps the method, and a service sends a
+// 303 after it has processed the write, to point at the result.
+func (c *APIClient) do(req *http.Request) (resp *http.Response, droppedTo string, err error) {
+	// Work on a copy, as the client may belong to the caller.
+	client := *c.HTTPClient
+	checkRedirect := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		// Read these first, as the caller's CheckRedirect may replace *next.
+		code := next.Response.StatusCode
+		target := next.URL.Scheme + "://" + next.URL.Host
+		method := via[len(via)-1].Method
+
+		if checkRedirect != nil {
+			if err := checkRedirect(next, via); err != nil {
+				return err
+			}
+		} else if len(via) >= 10 { // the default policy of net/http
+			return errors.New("stopped after 10 redirects")
+		}
+
+		// The method of next is read after the caller's CheckRedirect, which may
+		// have restored the original one.
+		isWrite := method != http.MethodGet && method != http.MethodHead
+		if (code == http.StatusMovedPermanently || code == http.StatusFound) && isWrite && next.Method == http.MethodGet {
+			droppedTo = target
+			return http.ErrUseLastResponse
+		}
+		return nil
+	}
+
+	resp, err = client.Do(req)
+	return resp, droppedTo, err
 }
 
 // errRequestDump is returned, wrapped with the writer's error, for a request
