@@ -717,10 +717,7 @@ func (c *APIClient) runRawRequestWithHeaders(method, url string, payloadBuffer i
 	}
 
 	if droppedTo != "" {
-		// Do not read the body, the service may be slow to send it.
-		_ = resp.Body.Close()
-		return nil, schemas.ConstructError(resp.StatusCode, []byte(fmt.Sprintf(
-			"%s was redirected to %s and not repeated there, use that address as the endpoint", method, droppedTo)))
+		return nil, droppedWriteError(resp, method, droppedTo)
 	}
 
 	// A 304 Not Modified is the successful outcome of a conditional GET: the
@@ -782,6 +779,15 @@ func (c *APIClient) do(req *http.Request) (resp *http.Response, droppedTo string
 
 	resp, err = client.Do(req)
 	return resp, droppedTo, err
+}
+
+// droppedWriteError closes resp, a redirect that do did not follow, and returns
+// the error for the write. It does not read the body, as the service may be slow
+// to send it.
+func droppedWriteError(resp *http.Response, method, droppedTo string) error {
+	_ = resp.Body.Close()
+	return schemas.ConstructError(resp.StatusCode, []byte(fmt.Sprintf(
+		"%s was redirected to %s and not repeated there, use that address as the endpoint", method, droppedTo)))
 }
 
 // errRequestDump is returned, wrapped with the writer's error, for a request
