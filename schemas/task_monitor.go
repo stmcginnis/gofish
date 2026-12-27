@@ -31,25 +31,67 @@ func PostObjectMultipart[T any,
 	return postObjectWithTask[T, PT](c, uri, payload, headers, true)
 }
 
+// PostWithTask sends a POST request that the service may process
+// asynchronously. If isMultipart is set, payload must be a map[string]io.Reader.
+//
+// A request that is answered with 412 Precondition Failed is sent once more
+// without the If-Match header. For a multipart payload that requires every
+// reader to be an io.Seeker, such as an *os.File, *bytes.Reader or
+// *strings.Reader. Otherwise the 412 is returned.
 func PostWithTask(c Client, uri string, payload any, headers map[string]string, isMultipart bool) (*http.Response, *TaskMonitorInfo, error) {
-	return sendWithTask(c, headers, func() (*http.Response, error) {
-		if isMultipart {
-			return c.PostMultipartWithHeaders(uri, payload.(map[string]io.Reader), headers)
-		}
+	if isMultipart {
+		parts := payload.(map[string]io.Reader)
+		return sendWithTask(c, headers, partsRewinder(parts), func() (*http.Response, error) {
+			return c.PostMultipartWithHeaders(uri, parts, headers)
+		})
+	}
+	return sendWithTask(c, headers, nil, func() (*http.Response, error) {
 		return c.PostWithHeaders(uri, payload, headers)
 	})
+}
+
+// partsRewinder records the current position of the readers of a multipart
+// payload. The function it returns moves them back there, so that the payload
+// can be sent again, and reports whether that was possible for all of them.
+func partsRewinder(parts map[string]io.Reader) func() bool {
+	type position struct {
+		seeker io.Seeker
+		offset int64
+	}
+	positions := make([]position, 0, len(parts))
+	for _, reader := range parts {
+		seeker, ok := reader.(io.Seeker)
+		if !ok {
+			return func() bool { return false }
+		}
+		offset, err := seeker.Seek(0, io.SeekCurrent)
+		if err != nil { // for example an *os.File that is a pipe
+			return func() bool { return false }
+		}
+		positions = append(positions, position{seeker, offset})
+	}
+	return func() bool {
+		for _, p := range positions {
+			if _, err := p.seeker.Seek(p.offset, io.SeekStart); err != nil {
+				return false
+			}
+		}
+		return true
+	}
 }
 
 // sendWithTask runs a mutating request via send and interprets the result as a
 // possibly-asynchronous operation. On a 412 Precondition Failed it drops the
 // If-Match header and retries once; some BMC implementations (e.g. Dell
-// iDRAC10) reject If-Match on these endpoints. A 202 Accepted response is
-// returned as a TaskMonitorInfo; any other success is returned as the raw
-// response for the caller to decode.
-func sendWithTask(c Client, headers map[string]string, send func() (*http.Response, error)) (*http.Response, *TaskMonitorInfo, error) {
+// iDRAC10) reject If-Match on these endpoints. If rewind is not nil, it is
+// called before the retry to make the payload readable again, and the 412 is
+// returned if it reports false. A 202 Accepted response is returned as a
+// TaskMonitorInfo; any other success is returned as the raw response for the
+// caller to decode.
+func sendWithTask(c Client, headers map[string]string, rewind func() bool, send func() (*http.Response, error)) (*http.Response, *TaskMonitorInfo, error) {
 	resp, err := send()
 
-	if err != nil && Is412PreconditionFailed(err) {
+	if err != nil && Is412PreconditionFailed(err) && (rewind == nil || rewind()) {
 		DeferredCleanupHTTPResponse(resp)
 		delete(headers, "If-Match")
 		resp, err = send()
@@ -72,7 +114,7 @@ func postObjectWithTask[T any,
 ](c Client, uri string, payload any, headers map[string]string, isMultipart bool) (*T, *TaskMonitorInfo, error) {
 	resp, taskMonitor, err := PostWithTask(c, uri, payload, headers, isMultipart)
 	defer DeferredCleanupHTTPResponse(resp)
-	if taskMonitor != nil {
+	if err != nil || taskMonitor != nil {
 		return nil, taskMonitor, err
 	}
 
@@ -87,7 +129,7 @@ func PatchObject[T any,
 }
 
 func PatchWithTask(c Client, uri string, payload any, headers map[string]string) (*http.Response, *TaskMonitorInfo, error) {
-	return sendWithTask(c, headers, func() (*http.Response, error) {
+	return sendWithTask(c, headers, nil, func() (*http.Response, error) {
 		return c.PatchWithHeaders(uri, payload, headers)
 	})
 }
@@ -97,7 +139,7 @@ func patchObjectWithTask[T any,
 ](c Client, uri string, payload any, headers map[string]string) (*T, *TaskMonitorInfo, error) {
 	resp, taskMonitor, err := PatchWithTask(c, uri, payload, headers)
 	defer DeferredCleanupHTTPResponse(resp)
-	if taskMonitor != nil {
+	if err != nil || taskMonitor != nil {
 		return nil, taskMonitor, err
 	}
 
