@@ -4,8 +4,6 @@
 
 package schemas
 
-import "net/url"
-
 // AuthToken contains the authentication and session information.
 type AuthToken struct {
 	Token     string
@@ -35,11 +33,7 @@ func CreateSession(c Client, uri, username, password string) (auth *AuthToken, e
 
 	auth = &AuthToken{}
 	auth.Token = resp.Header.Get("X-Auth-Token")
-	auth.Session = resp.Header.Get("Location")
-
-	if urlParser, err := url.ParseRequestURI(auth.Session); err == nil {
-		auth.Session = urlParser.RequestURI()
-	}
+	auth.Session = LocationURI(resp.Header)
 
 	return auth, err
 }

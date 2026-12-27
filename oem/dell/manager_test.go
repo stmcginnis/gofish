@@ -376,29 +376,31 @@ func TestImportSystemConfiguration(t *testing.T) {
 		}
 	})
 
-	t.Run("follows task Location", func(t *testing.T) {
-		client := &schemas.TestClient{CustomReturnForActions: map[string][]any{
-			http.MethodPost: {
-				&http.Response{StatusCode: http.StatusAccepted, Header: http.Header{"Location": []string{taskURI}}, Body: io.NopCloser(strings.NewReader(""))},
-			},
-			http.MethodGet: {
-				&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"Id":"JID_123","TaskState":"Running"}`))},
-			},
-		}}
-		manager := newDellManagerForImport(client, actionURI)
+	for _, location := range []string{taskURI, "https://idrac.example" + taskURI} {
+		t.Run("follows task Location "+location, func(t *testing.T) {
+			client := &schemas.TestClient{CustomReturnForActions: map[string][]any{
+				http.MethodPost: {
+					&http.Response{StatusCode: http.StatusAccepted, Header: http.Header{"Location": []string{location}}, Body: io.NopCloser(strings.NewReader(""))},
+				},
+				http.MethodGet: {
+					&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"Id":"JID_123","TaskState":"Running"}`))},
+				},
+			}}
+			manager := newDellManagerForImport(client, actionURI)
 
-		task, err := manager.ImportSystemConfiguration(validBody)
-		if err != nil {
-			t.Fatalf("unexpected import error: %v", err)
-		}
-		if task.ID != "JID_123" || task.TaskState != schemas.RunningTaskState {
-			t.Fatalf("unexpected task: %#v", task)
-		}
-		calls := client.CapturedCalls()
-		if len(calls) != 2 || calls[0].URL != actionURI || calls[1].URL != taskURI {
-			t.Fatalf("unexpected API calls: %#v", calls)
-		}
-	})
+			task, err := manager.ImportSystemConfiguration(validBody)
+			if err != nil {
+				t.Fatalf("unexpected import error: %v", err)
+			}
+			if task.ID != "JID_123" || task.TaskState != schemas.RunningTaskState {
+				t.Fatalf("unexpected task: %#v", task)
+			}
+			calls := client.CapturedCalls()
+			if len(calls) != 2 || calls[0].URL != actionURI || calls[1].URL != taskURI {
+				t.Fatalf("unexpected API calls: %#v", calls)
+			}
+		})
+	}
 }
 
 func newDellManagerForImport(client schemas.Client, actionURI string) *Manager {

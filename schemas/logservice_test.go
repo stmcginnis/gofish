@@ -202,6 +202,31 @@ func TestLogServiceCollectDiagnosticsDataNoLocation(t *testing.T) {
 	assertEquals(t, "", location)
 }
 
+// TestLogServiceCollectDiagnosticsDataAbsoluteLocation checks that the path is
+// returned when the service sends the Location header as an absolute URL.
+func TestLogServiceCollectDiagnosticsDataAbsoluteLocation(t *testing.T) {
+	logSvc, testClient := initLogServiceClient(t, logServiceBody)
+	entryURI := "/redfish/v1/Managers/BMC/LogServices/Log/Entries/10"
+
+	testClient.CustomReturnForActions = map[string][]any{
+		http.MethodPost: []any{
+			&http.Response{
+				StatusCode: http.StatusCreated,
+				Header:     http.Header{"Location": []string{"https://bmc.example" + entryURI}},
+				Body:       io.NopCloser(strings.NewReader(`{}`)),
+			},
+		}}
+
+	location, _, err := logSvc.CollectDiagnosticData(&LogServiceCollectDiagnosticDataParameters{
+		DiagnosticDataType: ManagerLogDiagnosticDataTypes,
+	})
+	if err != nil {
+		t.Errorf("Error triggering diagnostic data: %s", err)
+	}
+
+	assertEquals(t, entryURI, location)
+}
+
 // TestLogServiceCollectDiagnosticsDataUnsupported
 func TestLogServiceCollectionDiagnosticsDataUnsupported(t *testing.T) {
 	logSvc, _ := initLogServiceClient(t, logServiceBodyNoDiag)
