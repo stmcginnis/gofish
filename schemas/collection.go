@@ -256,7 +256,9 @@ func walkCollectionPages[T any, PT interface {
 			if builtOpts.expand == ExpandNone || !builtOpts.expandFallback {
 				return err
 			}
-			queryWithoutExpand := queryOpts
+			// Copy the options, as append could write into the caller's slice.
+			queryWithoutExpand := make([]QueryGroupOption, 0, len(queryOpts)+1)
+			queryWithoutExpand = append(queryWithoutExpand, queryOpts...)
 			queryWithoutExpand = append(queryWithoutExpand, WithCollectionQueryOpts(WithExpand(ExpandNone)))
 			collection, err = GetResourceCollection[T, PT](c, link, queryWithoutExpand...)
 			if err != nil {

@@ -242,3 +242,27 @@ func TestCollectionPaginationAutoExpandAcceptedOnNextLink(t *testing.T) {
 		})
 	}
 }
+
+// TestExpandFallbackKeepsCallerOptions verifies that the fallback to a request
+// without $expand does not write into spare capacity of the options the caller
+// passed, which may be shared with concurrent requests.
+func TestExpandFallbackKeepsCallerOptions(t *testing.T) {
+	c := &TestClient{CustomReturnForActions: map[string][]any{
+		http.MethodGet: {
+			&http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader("{}"))},
+			&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"Members":[]}`))},
+		},
+	}}
+	opts := make([]QueryGroupOption, 0, 2)
+	opts = append(opts, WithCollectionQueryOpts(WithExpand(ExpandOptionAsterisk), WithExpandFallback(true)))
+
+	if _, err := GetCollectionObjects[Chassis](c, "/redfish/v1/Chassis", opts...); err != nil {
+		t.Fatalf("expected the fallback to succeed, got %v", err)
+	}
+	if calls := c.CapturedCalls(); len(calls) != 2 || calls[1].URL != "/redfish/v1/Chassis" {
+		t.Errorf("expected a second request without $expand, got %v", calls)
+	}
+	if opts[:2][1] != nil {
+		t.Error("the fallback option was written into the caller's options")
+	}
+}
