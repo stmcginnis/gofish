@@ -481,6 +481,58 @@ func (c *APIClient) Get(url string) (*http.Response, error) {
 	return c.GetWithHeaders(url, nil)
 }
 
+// GetWithContext performs a GET request against the Redfish service that also
+// ends when ctx is done. This includes the wait for other requests to finish and
+// reading the response body. The client's own context applies as well. The
+// caller must close the response body.
+func (c *APIClient) GetWithContext(ctx context.Context, url string) (*http.Response, error) {
+	// context.AfterFunc runs cancel in a goroutine, so without this check the
+	// request could still be sent.
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	parent := c.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	reqCtx, cancel := context.WithCancel(parent)
+	stop := context.AfterFunc(ctx, cancel)
+	release := func() {
+		stop()
+		cancel()
+	}
+
+	resp, err := c.WithContext(reqCtx).Get(url)
+	if err != nil {
+		release()
+		if ctx.Err() != nil {
+			schemas.DeferredCleanupHTTPResponse(resp)
+			return nil, ctx.Err()
+		}
+		return resp, err
+	}
+	resp.Body = &contextBody{ReadCloser: resp.Body, clientCtx: parent, release: release}
+	return resp, nil
+}
+
+// contextBody is the body of a response to GetWithContext. It releases the
+// request's context when it is closed.
+type contextBody struct {
+	io.ReadCloser
+	clientCtx context.Context
+	release   func()
+}
+
+func (b *contextBody) Close() error {
+	defer b.release()
+	return b.ReadCloser.Close()
+}
+
+// ClientContext returns the client's own context. schemas.WaitForTaskMonitor
+// uses it to stop waiting between two requests when that context is done.
+func (b *contextBody) ClientContext() context.Context { return b.clientCtx }
+
 // GetWithHeaders performs a GET request against the Redfish service but allowing custom headers
 func (c *APIClient) GetWithHeaders(url string, customHeaders map[string]string) (*http.Response, error) {
 	relativePath := url

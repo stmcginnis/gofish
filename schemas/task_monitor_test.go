@@ -7,6 +7,7 @@ package schemas
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"sync"
@@ -743,4 +744,172 @@ func TestWaitForTaskMonitorObject(t *testing.T) {
 	)
 	RequireNoError(t, err)
 	AssertEqual(t, expected, object)
+}
+
+// TestWaitForTaskMonitorRetryAfterElapsed verifies that a Retry-After that is
+// zero or already in the past, for example because the service's clock is
+// behind, does not make WaitForTaskMonitor poll without waiting.
+func TestWaitForTaskMonitorRetryAfterElapsed(t *testing.T) {
+	const pollRate = 20 * time.Millisecond
+	for name, retryAfter := range map[string]string{
+		"zero":      "0",
+		"past date": "Sat, 01 Jan 2000 00:00:00 GMT",
+	} {
+		retryAfter := retryAfter // to support older go versions
+		t.Run(name, func(t *testing.T) {
+			accepted := func() *http.Response {
+				return &http.Response{
+					StatusCode: http.StatusAccepted,
+					Header:     http.Header{"Retry-After": []string{retryAfter}},
+					Body:       io.NopCloser(bytes.NewBufferString("")),
+				}
+			}
+			c := &TestClient{CustomReturnForActions: map[string][]any{
+				http.MethodGet: {
+					accepted(), accepted(), accepted(),
+					&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString(""))},
+				},
+			}}
+
+			start := time.Now()
+			resp, err := WaitForTaskMonitor(context.Background(), c, pollRate, &TaskMonitorInfo{TaskMonitor: "/Monitor"}, nil)
+			elapsed := time.Since(start)
+			DeferredCleanupHTTPResponse(resp)
+			RequireNoError(t, err)
+			if elapsed < 3*pollRate {
+				t.Errorf("expected at least %s for 3 waits, took %s", 3*pollRate, elapsed)
+			}
+		})
+	}
+}
+
+// cancelingClient cancels a context while it answers a GET, so the context is
+// done by the time WaitForTaskMonitor gets the response.
+type cancelingClient struct {
+	*TestClient
+	cancel context.CancelFunc
+}
+
+func (c *cancelingClient) Get(url string) (*http.Response, error) {
+	c.cancel()
+	return c.TestClient.Get(url)
+}
+
+// stalledBody blocks when it is read past its content, until it is closed, like
+// the body of a service that stops sending in the middle of a response.
+type stalledBody struct {
+	content io.Reader
+	onRead  func()
+	closed  chan struct{}
+	once    sync.Once
+}
+
+func newStalledBody(content string, onRead func()) *stalledBody {
+	return &stalledBody{content: bytes.NewBufferString(content), onRead: onRead, closed: make(chan struct{})}
+}
+
+func (b *stalledBody) Read(p []byte) (int, error) {
+	b.onRead()
+	if n, err := b.content.Read(p); err == nil {
+		return n, nil
+	}
+	<-b.closed
+	return 0, http.ErrBodyReadAfterClose
+}
+
+func (b *stalledBody) Close() error {
+	b.once.Do(func() { close(b.closed) })
+	return nil
+}
+
+// TestWaitForTaskMonitorContextDone verifies that WaitForTaskMonitor returns when
+// its context is done, with a client that has no GetWithContext. It must not wait
+// for a receiver, or for the rest of a response that the service does not finish.
+func TestWaitForTaskMonitorContextDone(t *testing.T) {
+	const running = `{"TaskState": "Running"}`
+	nothing := func() {}
+	for name, tc := range map[string]struct {
+		// client returns a client that calls cancel at the time to test.
+		client   func(response *http.Response, cancel func()) Client
+		body     func(cancel func()) *stalledBody
+		taskChan chan *Task
+	}{
+		"during the request": {
+			client: func(response *http.Response, cancel func()) Client {
+				return &cancelingClient{testClientReturning(response), cancel}
+			},
+			body: func(func()) *stalledBody { return newStalledBody(running, nothing) },
+		},
+		"during the request, unread channel": {
+			client: func(response *http.Response, cancel func()) Client {
+				return &cancelingClient{testClientReturning(response), cancel}
+			},
+			body:     func(func()) *stalledBody { return newStalledBody(running, nothing) },
+			taskChan: make(chan *Task),
+		},
+		"reading the task, unread channel": {
+			client:   func(response *http.Response, _ func()) Client { return testClientReturning(response) },
+			body:     func(cancel func()) *stalledBody { return newStalledBody(running, cancel) },
+			taskChan: make(chan *Task),
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			body := tc.body(cancel)
+			defer body.Close()
+			c := tc.client(&http.Response{StatusCode: http.StatusAccepted, Body: body}, cancel)
+
+			done := make(chan error, 1)
+			go func() {
+				_, err := WaitForTaskMonitor(ctx, c, time.Second, &TaskMonitorInfo{TaskMonitor: "/Monitor"}, tc.taskChan)
+				done <- err
+			}()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("expected the context error, got %v", err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("still blocked after the context was done")
+			}
+		})
+	}
+}
+
+func testClientReturning(response *http.Response) *TestClient {
+	return &TestClient{CustomReturnForActions: map[string][]any{http.MethodGet: {response}}}
+}
+
+func TestPollDelay(t *testing.T) {
+	const pastDate = "Sat, 01 Jan 2000 00:00:00 GMT"
+	for name, tc := range map[string]struct {
+		retryAfter      string
+		defaultPollRate time.Duration
+		want            time.Duration
+		// elapses is set if the wait is counted from when the header was
+		// parsed, so it is a little shorter than want when it is returned.
+		elapses bool
+	}{
+		"no header":                   {"", 10 * time.Second, 10 * time.Second, false},
+		"invalid":                     {"soon", 10 * time.Second, 10 * time.Second, false},
+		"longer than the default":     {"30", 10 * time.Second, 30 * time.Second, true},
+		"shorter than the default":    {"5", 10 * time.Second, 5 * time.Second, true},
+		"zero":                        {"0", 10 * time.Second, minRetryAfter, false},
+		"past date":                   {pastDate, 10 * time.Second, minRetryAfter, false},
+		"zero, fast default":          {"0", 50 * time.Millisecond, 50 * time.Millisecond, false},
+		"past date, fast default":     {pastDate, 50 * time.Millisecond, 50 * time.Millisecond, false},
+		"seconds overflow a Duration": {"9223372036854775807", 10 * time.Second, minRetryAfter, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := pollDelay(tc.retryAfter, tc.defaultPollRate)
+			if tc.elapses {
+				if got > tc.want || got < tc.want-time.Second {
+					t.Errorf("expected just under %s, got %s", tc.want, got)
+				}
+			} else if got != tc.want {
+				t.Errorf("expected %s, got %s", tc.want, got)
+			}
+		})
+	}
 }
