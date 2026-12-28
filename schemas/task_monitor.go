@@ -135,8 +135,112 @@ func ParseTaskMonitorInfo(c Client, resp *http.Response) *TaskMonitorInfo {
 	return taskMonitorInfo
 }
 
+// minRetryAfter is the shortest wait between two polls that a Retry-After
+// header can ask for.
+const minRetryAfter = time.Second
+
+// pollDelay returns how long to wait before the next poll. A Retry-After that is
+// zero or in the past, for example because the service's clock is behind, must
+// not lead to polling without a pause, so the wait is at least minRetryAfter, or
+// defaultPollRate if the caller asked for faster polling than that.
+func pollDelay(retryAfterHeader string, defaultPollRate time.Duration) time.Duration {
+	retryAfter, err := ParseRetryAfter(retryAfterHeader)
+	if err != nil {
+		return defaultPollRate
+	}
+	return max(time.Until(retryAfter), min(minRetryAfter, defaultPollRate))
+}
+
+// contextGetter is implemented by clients that can end a GET when a context is
+// done, such as *gofish.APIClient. It is not part of Client, because adding a
+// method there would break other implementations.
+type contextGetter interface {
+	GetWithContext(ctx context.Context, url string) (*http.Response, error)
+}
+
+func getWithContext(ctx context.Context, c Client, uri string) (*http.Response, error) {
+	if cg, ok := c.(contextGetter); ok {
+		return cg.GetWithContext(ctx, uri)
+	}
+	return c.Get(uri)
+}
+
+// clientContext returns the context of the client that sent the request, if the
+// response tells. The context of resp.Request is not used, because a custom
+// RoundTripper may have ended that one although the response is valid.
+func clientContext(resp *http.Response) context.Context {
+	if b, ok := resp.Body.(interface{ ClientContext() context.Context }); ok {
+		return b.ClientContext()
+	}
+	return context.Background()
+}
+
+// closeBody closes the response without reading the rest of the body, which the
+// service may be slow to send.
+func closeBody(resp *http.Response) {
+	if resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+// waitForNextPoll sends the task in resp, the response to a poll that found the
+// task still running, to taskChan and waits until it is time for the next poll.
+// It closes the response, and returns an error if ctx or the client's own context
+// is done.
+func waitForNextPoll(ctx context.Context, c Client, resp *http.Response, defaultPollRate time.Duration, taskChan chan<- *Task) error {
+	defer closeBody(resp)
+	clientCtx := clientContext(resp)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if clientCtx.Err() != nil {
+		return clientCtx.Err()
+	}
+
+	if taskChan != nil {
+		task := &Task{}
+		if err := json.NewDecoder(resp.Body).Decode(task); err == nil || task.ODataID != "" {
+			task.SetClient(c)
+		} else {
+			task = nil // indicate that we're still getting a response
+		}
+		select {
+		case taskChan <- task:
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-clientCtx.Done():
+			return clientCtx.Err()
+		}
+	}
+
+	waitTime := pollDelay(resp.Header.Get("Retry-After"), defaultPollRate)
+	DeferredCleanupHTTPResponse(resp)
+
+	select {
+	case <-time.After(waitTime):
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-clientCtx.Done():
+		return clientCtx.Err()
+	}
+}
+
+// WaitForTaskMonitor polls the task monitor until the task completes and returns
+// the final response. It waits as long as the service's Retry-After header asks
+// for between polls, or defaultPollRate if there is none. A defaultPollRate that
+// is not positive means 10 seconds.
+//
+// If taskChan is not nil, it receives the Task from every poll that finds the
+// task still running, or nil if the response does not contain one. Each send
+// waits for the receiver until ctx is done.
+//
+// It returns when ctx is done. If the client has a GetWithContext method, as
+// *gofish.APIClient does, that also aborts a poll in progress, and from the first
+// poll on, the client's own context ends the wait as well. The body of the final
+// response can still be read after ctx is done.
 func WaitForTaskMonitor(ctx context.Context, c Client, defaultPollRate time.Duration, taskMonitor *TaskMonitorInfo, taskChan chan<- *Task) (*http.Response, error) {
-	if defaultPollRate == 0 {
+	if defaultPollRate <= 0 {
 		defaultPollRate = 10 * time.Second
 	}
 
@@ -154,44 +258,37 @@ func WaitForTaskMonitor(ctx context.Context, c Client, defaultPollRate time.Dura
 		}
 	}
 
+	// ctx must not end the final response, which the caller reads after this
+	// function has returned, so the polls use a context that can be detached.
+	pollCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	detach := context.AfterFunc(ctx, cancel)
+	defer detach()
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 
-		resp, err := c.Get(taskMonitor.TaskMonitor)
+		resp, err := getWithContext(pollCtx, c, taskMonitor.TaskMonitor)
 		if err != nil {
 			DeferredCleanupHTTPResponse(resp)
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			return resp, err
 		}
 
-		if resp.StatusCode == http.StatusAccepted {
-			if taskChan != nil {
-				task := &Task{}
-				if err := json.NewDecoder(resp.Body).Decode(task); err == nil || task.ODataID != "" {
-					task.SetClient(c)
-					taskChan <- task
-				} else {
-					taskChan <- nil // indicate that we're still getting a response
-				}
-			}
-
-			waitTime := defaultPollRate
-			if retryAfter, err := ParseRetryAfter(resp.Header.Get("Retry-After")); err == nil {
-				waitTime = time.Until(retryAfter)
-			}
-
-			DeferredCleanupHTTPResponse(resp)
-
-			select {
-			case <-time.After(waitTime):
-				continue
-			case <-ctx.Done():
+		if resp.StatusCode != http.StatusAccepted {
+			// the task monitor is complete, return the raw response
+			if !detach() {
+				closeBody(resp)
 				return nil, ctx.Err()
 			}
-		} else {
-			// the task monitor is complete, return the raw response
 			return resp, nil
+		}
+
+		if err := waitForNextPoll(ctx, c, resp, defaultPollRate, taskChan); err != nil {
+			return nil, err
 		}
 	}
 }

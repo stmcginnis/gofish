@@ -232,6 +232,185 @@ func TestGetWithHeadersNotModified(t *testing.T) {
 	}
 }
 
+// waitForTask runs WaitForTaskMonitor and fails the test if it does not return.
+func waitForTask(ctx context.Context, t *testing.T, client *APIClient, taskChan chan<- *schemas.Task) (*http.Response, error) {
+	t.Helper()
+	type result struct {
+		resp *http.Response
+		err  error
+	}
+	done := make(chan result, 1)
+	go func() {
+		resp, err := schemas.WaitForTaskMonitor(ctx, client, time.Millisecond, &schemas.TaskMonitorInfo{TaskMonitor: "/monitor"}, taskChan)
+		done <- result{resp, err}
+	}()
+	select {
+	case r := <-done:
+		return r.resp, r.err
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitForTaskMonitor did not return after the context was done")
+		return nil, nil
+	}
+}
+
+// TestWaitForTaskMonitorAborts verifies that WaitForTaskMonitor returns when the
+// context passed to it, or the client's own context, is done, whatever it is
+// waiting for at that time.
+func TestWaitForTaskMonitorAborts(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		stall string // the part of the response that the service does not finish
+		// unread passes a task channel that nothing reads.
+		unread bool
+	}{
+		{"headers", "headers", false},
+		{"body", "body", false},
+		{"body, unread channel", "body", true},
+		{"unread channel", "", true},
+		{"next poll", "", false},
+	} {
+		for _, source := range []string{"argument", "client"} {
+			tc, source := tc, source // to support older go versions
+			t.Run(tc.name+", "+source, func(t *testing.T) {
+				t.Parallel()
+				polling := make(chan struct{})
+				release := make(chan struct{})
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if r.URL.Path != "/monitor" {
+						fmt.Fprint(w, "{}")
+						return
+					}
+					if tc.stall == "headers" {
+						close(polling)
+						<-release
+						return
+					}
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusAccepted)
+					if tc.stall == "body" {
+						fmt.Fprint(w, `{"TaskState":`)
+						w.(http.Flusher).Flush()
+						close(polling)
+						<-release
+						return
+					}
+					fmt.Fprint(w, `{"TaskState":"Running"}`)
+					close(polling)
+				}))
+				defer ts.Close()
+				defer close(release)
+
+				client, err := Connect(ClientConfig{Endpoint: ts.URL})
+				if err != nil {
+					t.Fatalf("connect failed: %v", err)
+				}
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				waitCtx := ctx
+				if source == "client" {
+					client = client.WithContext(ctx)
+					waitCtx = context.Background()
+				}
+				var taskChan chan *schemas.Task
+				if tc.unread {
+					taskChan = make(chan *schemas.Task)
+				}
+				go func() {
+					<-polling
+					// Let the client get to the point where it waits. If it
+					// is slower, the context ends an earlier step instead.
+					time.Sleep(50 * time.Millisecond)
+					cancel()
+				}()
+
+				resp, err := waitForTask(waitCtx, t, client, taskChan)
+				schemas.DeferredCleanupHTTPResponse(resp)
+				if !errors.Is(err, context.Canceled) {
+					t.Errorf("expected the context error, got %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestWaitForTaskMonitorResponseOutlivesContext verifies that the body of the
+// final response can be read after the context passed to WaitForTaskMonitor is
+// done, as a caller does that defers cancel and returns the response.
+func TestWaitForTaskMonitorResponseOutlivesContext(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "{")
+		if r.URL.Path == "/monitor" {
+			w.(http.Flusher).Flush()
+			<-release
+		}
+		fmt.Fprint(w, "}")
+	}))
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: ts.URL})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	resp, err := waitForTask(ctx, t, client, nil)
+	cancel()
+	close(release)
+	if err != nil {
+		t.Fatalf("expected the task to complete, got %v", err)
+	}
+	defer schemas.DeferredCleanupHTTPResponse(resp)
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != "{}" {
+		t.Errorf("unexpected body %q, error %v", body, err)
+	}
+}
+
+// TestGetWithContextAlreadyDone verifies that no request is sent for a context
+// that is done before the call.
+func TestGetWithContextAlreadyDone(t *testing.T) {
+	ts, reset, methods := recordingServer(nil)
+	defer ts.Close()
+	client, err := Connect(ClientConfig{Endpoint: ts.URL})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	reset()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for i := 0; i < 50; i++ {
+		resp, err := client.GetWithContext(ctx, "/redfish/v1/")
+		schemas.DeferredCleanupHTTPResponse(resp)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected the context error, got %v", err)
+		}
+	}
+	if got := methods(http.MethodGet); len(got) != 0 {
+		t.Errorf("expected no request, got %d", len(got))
+	}
+}
+
+// TestGetWithContextWhileQueued verifies that the context also ends the wait for
+// a request slot, which another request may hold for a long time.
+func TestGetWithContextWhileQueued(t *testing.T) {
+	ts := newSessionServer()
+	defer ts.Close()
+	client, err := Connect(ClientConfig{Endpoint: ts.URL, MaxConcurrentRequests: 1})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	client.sem <- true
+	defer client.releaseSemaphore()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	resp, err := client.GetWithContext(ctx, "/redfish/v1/")
+	schemas.DeferredCleanupHTTPResponse(resp)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("expected the context error, got %v", err)
+	}
+}
+
 func TestClientRunRawRequestNoURL(t *testing.T) {
 	client := APIClient{sem: make(chan bool, 1)}
 
