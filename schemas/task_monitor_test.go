@@ -10,6 +10,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -204,6 +207,154 @@ func TestPostWithTask(t *testing.T) { //nolint:funlen
 						"expected task ID [%q], actual [%q]",
 						test.expectedTask.Task.ID, taskMonitorInfo.Task.ID)
 				}
+			}
+		})
+	}
+}
+
+// multipartClient reads the multipart payload as the real client does, so the
+// readers are consumed by each call, and records what each call sent.
+type multipartClient struct {
+	*TestClient
+	sent []map[string]string
+}
+
+func (c *multipartClient) PostMultipartWithHeaders(url string, payload map[string]io.Reader, headers map[string]string) (*http.Response, error) {
+	parts := make(map[string]string)
+	for name, reader := range payload {
+		b, err := io.ReadAll(reader)
+		if err != nil {
+			return nil, err
+		}
+		parts[name] = string(b)
+	}
+	c.sent = append(c.sent, parts)
+	return c.TestClient.PostMultipartWithHeaders(url, nil, headers)
+}
+
+func newMultipartClient(statusCodes ...int) *multipartClient {
+	c := &multipartClient{TestClient: &TestClient{CustomReturnForActions: map[string][]any{}}}
+	for _, code := range statusCodes {
+		c.CustomReturnForActions[http.MethodPost] = append(c.CustomReturnForActions[http.MethodPost],
+			&http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("{}"))})
+	}
+	return c
+}
+
+// TestPostMultipartRetryResendsPayload verifies that the retry after a 412
+// sends the same payload as the first request, and not the empty files left
+// after the first request has read them.
+func TestPostMultipartRetryResendsPayload(t *testing.T) {
+	file, err := os.Create(filepath.Join(t.TempDir(), "firmware.bin"))
+	RequireNoError(t, err)
+	defer file.Close()
+	_, err = file.WriteString("HEADERFIRMWARE")
+	RequireNoError(t, err)
+	// A reader that the caller has already advanced must go back to where the
+	// caller left it, not to its start.
+	_, err = file.Seek(int64(len("HEADER")), io.SeekStart)
+	RequireNoError(t, err)
+
+	c := newMultipartClient(http.StatusPreconditionFailed, http.StatusOK)
+	headers := map[string]string{"If-Match": `W/"gen-1"`}
+	resp, _, err := PostWithTask(c, "/update", map[string]io.Reader{
+		"UpdateParameters": strings.NewReader(`{"Targets":[]}`),
+		"UpdateFile":       file,
+	}, headers, true)
+	defer DeferredCleanupHTTPResponse(resp)
+	RequireNoError(t, err)
+
+	want := map[string]string{"UpdateParameters": `{"Targets":[]}`, "UpdateFile": "FIRMWARE"}
+	AssertEqual(t, []map[string]string{want, want}, c.sent)
+	if _, ok := headers["If-Match"]; ok {
+		t.Error("expected If-Match to be removed for the retry")
+	}
+}
+
+// TestPostMultipartNoRetryWithoutSeeker verifies that the 412 is returned when
+// the payload cannot be read a second time.
+func TestPostMultipartNoRetryWithoutSeeker(t *testing.T) {
+	c := newMultipartClient(http.StatusPreconditionFailed, http.StatusOK)
+	resp, _, err := PostWithTask(c, "/update", map[string]io.Reader{
+		"UpdateParameters": strings.NewReader("{}"),
+		"UpdateFile":       bytes.NewBufferString("FIRMWARE"),
+	}, map[string]string{"If-Match": `W/"gen-1"`}, true)
+	DeferredCleanupHTTPResponse(resp)
+	if !Is412PreconditionFailed(err) {
+		t.Errorf("expected the 412 to be returned, got %v", err)
+	}
+	AssertEqual(t, []map[string]string{{"UpdateParameters": "{}", "UpdateFile": "FIRMWARE"}}, c.sent)
+}
+
+// brokenSeeker is a reader that fails on the given call to Seek.
+type brokenSeeker struct {
+	io.ReadSeeker
+	failOn, calls int
+}
+
+func (s *brokenSeeker) Seek(offset int64, whence int) (int64, error) {
+	s.calls++
+	if s.calls == s.failOn {
+		return 0, errors.New("seek failed")
+	}
+	return s.ReadSeeker.Seek(offset, whence)
+}
+
+// TestPostMultipartSeekError verifies that the 412 is returned, and not the
+// error from Seek, if a reader does not report its position or cannot go back.
+func TestPostMultipartSeekError(t *testing.T) {
+	for name, failOn := range map[string]int{"position": 1, "rewind": 2} {
+		t.Run(name, func(t *testing.T) {
+			c := newMultipartClient(http.StatusPreconditionFailed, http.StatusOK)
+			file := &brokenSeeker{ReadSeeker: strings.NewReader("FIRMWARE"), failOn: failOn}
+			resp, _, err := PostWithTask(c, "/update", map[string]io.Reader{"UpdateFile": file},
+				map[string]string{"If-Match": `W/"gen-1"`}, true)
+			DeferredCleanupHTTPResponse(resp)
+			if !Is412PreconditionFailed(err) {
+				t.Errorf("expected the 412 to be returned, got %v", err)
+			}
+			AssertEqual(t, failOn, file.calls)
+			AssertEqual(t, []map[string]string{{"UpdateFile": "FIRMWARE"}}, c.sent)
+		})
+	}
+}
+
+// TestObjectRequestsReturnError verifies that the functions that decode the
+// response return the service's error, as there is no response to decode then.
+func TestObjectRequestsReturnError(t *testing.T) {
+	failing := func(method string, code int) *TestClient {
+		return &TestClient{CustomReturnForActions: map[string][]any{
+			method: {&http.Response{StatusCode: code, Body: io.NopCloser(strings.NewReader("{}"))}},
+		}}
+	}
+	for name, tc := range map[string]struct {
+		code int
+		send func() (*ComputerSystem, *TaskMonitorInfo, error)
+	}{
+		"PostObject": {http.StatusBadRequest, func() (*ComputerSystem, *TaskMonitorInfo, error) {
+			return PostObject[ComputerSystem](failing(http.MethodPost, http.StatusBadRequest), "/x", nil, nil)
+		}},
+		"PatchObject": {http.StatusBadRequest, func() (*ComputerSystem, *TaskMonitorInfo, error) {
+			return PatchObject[ComputerSystem](failing(http.MethodPatch, http.StatusBadRequest), "/x", nil, nil)
+		}},
+		"PostObjectMultipart without retry": {http.StatusPreconditionFailed, func() (*ComputerSystem, *TaskMonitorInfo, error) {
+			return PostObjectMultipart[ComputerSystem](newMultipartClient(http.StatusPreconditionFailed), "/x",
+				map[string]io.Reader{"UpdateFile": bytes.NewBufferString("FIRMWARE")}, nil)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("panic: %v", r)
+				}
+			}()
+			system, taskInfo, err := tc.send()
+			var rfErr *Error
+			if !errors.As(err, &rfErr) || rfErr.HTTPReturnedStatusCode != tc.code {
+				t.Errorf("expected an error with status %d, got %v", tc.code, err)
+			}
+			if system != nil || taskInfo != nil {
+				t.Errorf("expected no result, got %v and %v", system, taskInfo)
 			}
 		})
 	}
