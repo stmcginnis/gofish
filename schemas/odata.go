@@ -71,9 +71,12 @@ func WithCollectionQueryOpts(queryOpts ...QueryOption) func(*QueryGroup) {
 func BuildQueryGroup(c Client, opts ...QueryGroupOption) *QueryGroup {
 	queryGroup := &QueryGroup{}
 
-	// apply client settings first, followed by override settings
-	opts = append(c.GetSettings().DefaultQueryOptions, opts...)
-
+	// Apply client settings first, followed by override settings. Do not append
+	// opts to the settings: the slice is shared by all requests of the client,
+	// and append would write into it if it has spare capacity.
+	for _, opt := range c.GetSettings().DefaultQueryOptions {
+		opt(queryGroup)
+	}
 	for _, opt := range opts {
 		opt(queryGroup)
 	}

@@ -32,3 +32,21 @@ func TestBuildQuery(t *testing.T) {
 		})
 	}
 }
+
+// TestBuildQueryGroupKeepsDefaultOptions verifies that per-request options are
+// not written into spare capacity of the client's default options. Concurrent
+// requests share that slice, so they would overwrite each other's options.
+func TestBuildQueryGroupKeepsDefaultOptions(t *testing.T) {
+	defaults := make([]QueryGroupOption, 0, 2)
+	defaults = append(defaults, WithCollectionQueryOpts(WithExpand(ExpandOptionPeriod)))
+	c := &TestClient{}
+	c.Settings.DefaultQueryOptions = defaults
+
+	group := BuildQueryGroup(c, WithCollectionQueryOpts(WithExpand(ExpandOptionAsterisk)))
+	if got := group.QueryCollection.expand; got != ExpandOptionAsterisk {
+		t.Errorf("expected the request option to override the default, got %q", got)
+	}
+	if defaults[:2][1] != nil {
+		t.Error("request option was written into the client's default options")
+	}
+}
