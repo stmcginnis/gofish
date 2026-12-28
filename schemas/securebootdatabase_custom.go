@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/url"
 )
 
 // This action shall perform a reset of this UEFI Secure Boot key database. The
@@ -146,14 +145,9 @@ func postToSecureBootCollection[T any, PT GenericSchemaObjectPointer[T]](
 		return (*T)(entity), nil
 	}
 
-	location := resp.Header.Get("Location")
+	location := LocationURI(resp.Header)
 	if location == "" {
 		return nil, nil
-	}
-
-	// The header may hold an absolute URL while the client expects a path.
-	if parsed, err := url.ParseRequestURI(location); err == nil {
-		location = parsed.RequestURI()
 	}
 
 	return GetObject[T, PT](c, location)

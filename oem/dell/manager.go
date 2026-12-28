@@ -221,7 +221,7 @@ func (m *Manager) ImportSystemConfiguration(b *ImportSystemConfigurationBody) (*
 		return nil, err
 	}
 
-	location := res.Header.Get("Location")
+	location := schemas.LocationURI(res.Header)
 	if location == "" {
 		return nil, errors.New("import system configuration response is missing Location header")
 	}

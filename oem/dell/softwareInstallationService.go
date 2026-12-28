@@ -259,7 +259,7 @@ func (sis *SoftwareInstallationService) InstallFromRepository(b *InstallFromRepo
 		return nil, err
 	}
 
-	location := res.Header.Get("Location")
+	location := schemas.LocationURI(res.Header)
 	if location == "" {
 		return nil, errors.New("install from repository response is missing Location header")
 	}

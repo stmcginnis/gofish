@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"time"
 )
@@ -41,6 +42,18 @@ func CleanupHTTPResponse(response *http.Response) error {
 // DeferredCleanupHTTPResponse is the same as CleanupHTTPResponse but intended to be used when we don't care about the error.
 func DeferredCleanupHTTPResponse(response *http.Response) {
 	_ = CleanupHTTPResponse(response)
+}
+
+// LocationURI returns the Location header in the form that Client methods
+// expect. Services may send an absolute URL, but the client adds its endpoint to
+// every URI it requests, so only the path and query of such a URL are returned.
+// It returns "" if there is no Location header.
+func LocationURI(header http.Header) string {
+	location := header.Get("Location")
+	if u, err := url.Parse(location); err == nil && u.Scheme != "" && u.Opaque == "" {
+		return u.RequestURI()
+	}
+	return location
 }
 
 func ParseRetryAfter(retryAfterStr string) (time.Time, error) {

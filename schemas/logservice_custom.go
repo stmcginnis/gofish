@@ -75,7 +75,7 @@ func (l *LogService) CollectDiagnosticData(params *LogServiceCollectDiagnosticDa
 		return "", taskInfo, err
 	}
 
-	return resp.Header.Get("Location"), nil, nil
+	return LocationURI(resp.Header), nil, nil
 }
 
 // For Redfish v1.2+

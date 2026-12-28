@@ -429,6 +429,34 @@ func TestPatchObject(t *testing.T) {
 	AssertEqual(t, expected, object)
 }
 
+// TestTaskMonitorAbsoluteLocation verifies that a task monitor that the service
+// sends as an absolute URL can be polled. The client adds its endpoint to the
+// URI, so only the path may be kept.
+func TestTaskMonitorAbsoluteLocation(t *testing.T) {
+	c := &TestClient{CustomReturnForActions: map[string][]any{
+		http.MethodPost: {
+			&http.Response{
+				StatusCode: http.StatusAccepted,
+				Header:     http.Header{"Location": []string{"https://bmc.example/redfish/v1/TaskService/TaskMonitors/1?a=b"}},
+				Body:       io.NopCloser(bytes.NewBufferString("")),
+			},
+		},
+		http.MethodGet: {
+			&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewBufferString("{}"))},
+		},
+	}}
+
+	resp, taskInfo, err := PostWithTask(c, "/Action/test", nil, nil, false)
+	DeferredCleanupHTTPResponse(resp)
+	RequireNoError(t, err)
+	resp, err = WaitForTaskMonitor(context.Background(), c, 0, taskInfo, nil)
+	DeferredCleanupHTTPResponse(resp)
+	RequireNoError(t, err)
+
+	calls := c.CapturedCalls()
+	AssertEqual(t, "/redfish/v1/TaskService/TaskMonitors/1?a=b", calls[len(calls)-1].URL)
+}
+
 func TestWaitForTaskMonitor(t *testing.T) { //nolint: funlen
 	startTime := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
 	testTaskMonitorURI := "/TaskService/TaskMonitors/1"

@@ -117,7 +117,7 @@ func ParseTaskMonitorInfo(c Client, resp *http.Response) *TaskMonitorInfo {
 	// If a response body is provided,
 	// it __shall__ contain a representation of the Task resource that represents the state of the operation.
 	taskMonitorInfo := &TaskMonitorInfo{
-		TaskMonitor: resp.Header.Get("Location"),
+		TaskMonitor: LocationURI(resp.Header),
 	}
 
 	retryAfter, err := ParseRetryAfter(resp.Header.Get("Retry-After"))

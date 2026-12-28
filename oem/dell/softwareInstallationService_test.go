@@ -81,29 +81,31 @@ func TestInstallFromRepository(t *testing.T) {
 		}
 	})
 
-	t.Run("follows job Location", func(t *testing.T) {
-		client := &schemas.TestClient{CustomReturnForActions: map[string][]any{
-			http.MethodPost: {
-				&http.Response{StatusCode: http.StatusAccepted, Header: http.Header{"Location": []string{jobURI}}, Body: io.NopCloser(strings.NewReader(""))},
-			},
-			http.MethodGet: {
-				&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"Id":"JID_456","JobState":"Running"}`))},
-			},
-		}}
-		service := newSoftwareInstallationService(client, actionURI)
+	for _, location := range []string{jobURI, "https://idrac.example" + jobURI} {
+		t.Run("follows job Location "+location, func(t *testing.T) {
+			client := &schemas.TestClient{CustomReturnForActions: map[string][]any{
+				http.MethodPost: {
+					&http.Response{StatusCode: http.StatusAccepted, Header: http.Header{"Location": []string{location}}, Body: io.NopCloser(strings.NewReader(""))},
+				},
+				http.MethodGet: {
+					&http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"Id":"JID_456","JobState":"Running"}`))},
+				},
+			}}
+			service := newSoftwareInstallationService(client, actionURI)
 
-		job, err := service.InstallFromRepository(validBody)
-		if err != nil {
-			t.Fatalf("unexpected install error: %v", err)
-		}
-		if job.ID != "JID_456" || job.JobState != "Running" {
-			t.Fatalf("unexpected job: %#v", job)
-		}
-		calls := client.CapturedCalls()
-		if len(calls) != 2 || calls[0].URL != actionURI || calls[1].URL != jobURI {
-			t.Fatalf("unexpected API calls: %#v", calls)
-		}
-	})
+			job, err := service.InstallFromRepository(validBody)
+			if err != nil {
+				t.Fatalf("unexpected install error: %v", err)
+			}
+			if job.ID != "JID_456" || job.JobState != "Running" {
+				t.Fatalf("unexpected job: %#v", job)
+			}
+			calls := client.CapturedCalls()
+			if len(calls) != 2 || calls[0].URL != actionURI || calls[1].URL != jobURI {
+				t.Fatalf("unexpected API calls: %#v", calls)
+			}
+		})
+	}
 }
 
 func newSoftwareInstallationService(client schemas.Client, actionURI string) *SoftwareInstallationService {
