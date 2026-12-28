@@ -1669,3 +1669,330 @@ func TestDumpWriterRemovesItself(t *testing.T) {
 		t.Errorf("expected only the request dump to be written, got %d dumps", got)
 	}
 }
+
+// redirectingServer answers every request with a redirect to the same path on
+// target, as a service does that sends HTTP clients to its HTTPS port.
+func redirectingServer(target string, code int) *httptest.Server {
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Location", target+r.URL.Path)
+		w.WriteHeader(code)
+	}))
+}
+
+// TestRedirectThatDropsMethodIsAnError verifies that a write that net/http
+// repeats as a GET after a 301 or 302 is reported as an error, because the
+// service never received it.
+func TestRedirectThatDropsMethodIsAnError(t *testing.T) {
+	const uri = "/redfish/v1/Systems/1"
+	payload := map[string]string{"AssetTag": "x"}
+	writes := map[string]func(c *APIClient) (*http.Response, error){
+		http.MethodPost:   func(c *APIClient) (*http.Response, error) { return c.Post(uri, payload) },
+		http.MethodPut:    func(c *APIClient) (*http.Response, error) { return c.Put(uri, payload) },
+		http.MethodPatch:  func(c *APIClient) (*http.Response, error) { return c.Patch(uri, payload) },
+		http.MethodDelete: func(c *APIClient) (*http.Response, error) { return c.Delete(uri) },
+	}
+
+	for _, code := range []int{http.StatusMovedPermanently, http.StatusFound} {
+		for method, write := range writes {
+			t.Run(fmt.Sprintf("%d %s", code, method), func(t *testing.T) {
+				ts, reset, methods := recordingServer(nil)
+				defer ts.Close()
+				redirect := redirectingServer(ts.URL, code)
+				defer redirect.Close()
+
+				// Reads work through the redirect, so connecting succeeds.
+				client, err := Connect(ClientConfig{Endpoint: redirect.URL, Username: "user", Password: "pass", BasicAuth: true})
+				if err != nil {
+					t.Fatalf("connect failed: %v", err)
+				}
+				reset()
+
+				resp, err := write(client)
+				schemas.DeferredCleanupHTTPResponse(resp)
+				var rfErr *schemas.Error
+				if !errors.As(err, &rfErr) || rfErr.HTTPReturnedStatusCode != code {
+					t.Fatalf("expected an error with status %d, got %v", code, err)
+				}
+				if !strings.Contains(err.Error(), ts.URL) {
+					t.Errorf("expected the error to name the redirect target, got %v", err)
+				}
+				if got := methods(method); len(got) != 0 {
+					t.Errorf("expected no %s to reach the service, got %v", method, got)
+				}
+			})
+		}
+	}
+}
+
+// TestConnectSessionThroughRedirect verifies that Connect does not return a
+// client without a session when a redirect drops the POST that creates it.
+func TestConnectSessionThroughRedirect(t *testing.T) {
+	for _, tc := range []struct {
+		code    int
+		wantErr bool
+	}{
+		{http.StatusMovedPermanently, true},
+		{http.StatusFound, true},
+		{http.StatusTemporaryRedirect, false},
+		{http.StatusPermanentRedirect, false},
+	} {
+		t.Run(fmt.Sprint(tc.code), func(t *testing.T) {
+			ts, _, _ := recordingServer(nil)
+			defer ts.Close()
+			redirect := redirectingServer(ts.URL, tc.code)
+			defer redirect.Close()
+
+			client, err := Connect(ClientConfig{Endpoint: redirect.URL, Username: "user", Password: "pass"})
+			if tc.wantErr {
+				if err == nil {
+					t.Fatal("expected connect to fail when the session POST is dropped")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("connect failed: %v", err)
+			}
+			if session, err := client.GetSession(); err != nil || session.Token != "token" {
+				t.Errorf("expected a session, got %v, error %v", session, err)
+			}
+		})
+	}
+}
+
+// TestRedirectSeeOtherIsFollowed verifies that a 303 is not an error. The
+// service sends it after it has processed the request, to point at the result.
+func TestRedirectSeeOtherIsFollowed(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost:
+			http.Redirect(w, r, "/redfish/v1/Result", http.StatusSeeOther)
+		case r.URL.Path == "/redfish/v1/Result":
+			fmt.Fprint(w, `{"@odata.id":"/redfish/v1/Result"}`)
+		default:
+			fmt.Fprint(w, "{}")
+		}
+	}))
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: ts.URL})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	resp, err := client.Post("/redfish/v1/Action", nil)
+	if err != nil {
+		t.Fatalf("expected the 303 to be followed, got %v", err)
+	}
+	defer schemas.DeferredCleanupHTTPResponse(resp)
+	if body, err := io.ReadAll(resp.Body); err != nil || string(body) != `{"@odata.id":"/redfish/v1/Result"}` {
+		t.Errorf("unexpected body %q, error %v", body, err)
+	}
+}
+
+// TestRedirectMethodKeptByCheckRedirect verifies that a write is accepted if the
+// caller's HTTP client keeps its method when it follows the redirect.
+func TestRedirectMethodKeptByCheckRedirect(t *testing.T) {
+	ts, _, methods := recordingServer(nil)
+	defer ts.Close()
+	redirect := redirectingServer(ts.URL, http.StatusFound)
+	defer redirect.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: redirect.URL, HTTPClient: &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			req.Method = via[0].Method
+			return nil
+		},
+	}})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	if _, err := client.Delete("/redfish/v1/Systems/1"); err != nil {
+		t.Errorf("expected the DELETE to succeed, got %v", err)
+	}
+	if got := methods(http.MethodDelete); len(got) != 1 {
+		t.Errorf("expected one DELETE to reach the service, got %v", got)
+	}
+}
+
+// TestCustomRoundTripperWithoutRequest verifies that a response from a caller's
+// RoundTripper that leaves Response.Request unset is accepted.
+func TestCustomRoundTripperWithoutRequest(t *testing.T) {
+	client, err := Connect(ClientConfig{
+		Endpoint: "http://bmc.example",
+		HTTPClient: &http.Client{Transport: roundTripperFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	resp, err := client.Post("/redfish/v1/Action", nil)
+	schemas.DeferredCleanupHTTPResponse(resp)
+	if err != nil {
+		t.Errorf("expected the POST to succeed, got %v", err)
+	}
+}
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// TestRedirectDetectedWithoutResponseRequest verifies that a dropped write is
+// reported if the caller's RoundTripper leaves Response.Request unset.
+func TestRedirectDetectedWithoutResponseRequest(t *testing.T) {
+	var sent []string
+	client, err := Connect(ClientConfig{
+		Endpoint: "http://bmc.example",
+		HTTPClient: &http.Client{Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			sent = append(sent, r.Method+" "+r.URL.Scheme)
+			resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}
+			if r.URL.Scheme == "http" && r.Method != http.MethodGet {
+				resp.StatusCode = http.StatusFound
+				resp.Header.Set("Location", "https://bmc.example"+r.URL.Path)
+			}
+			return resp, nil
+		})},
+	})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	sent = nil
+
+	resp, err := client.Post("/redfish/v1/Action", nil)
+	schemas.DeferredCleanupHTTPResponse(resp)
+	var rfErr *schemas.Error
+	if !errors.As(err, &rfErr) || rfErr.HTTPReturnedStatusCode != http.StatusFound {
+		t.Errorf("expected an error with status 302, got %v", err)
+	}
+	// The GET that would replace the write is of no use, so it is not sent.
+	if len(sent) != 1 || sent[0] != "POST http" {
+		t.Errorf("expected only the POST to be sent, got %v", sent)
+	}
+}
+
+// TestRedirectErrorOmitsQuery verifies that the error for a dropped write names
+// only the scheme and host it was redirected to. The rest of the URL may hold
+// credentials, and errors end up in logs.
+func TestRedirectErrorOmitsQuery(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			http.Redirect(w, r, "https://user:userinfosecret@bmc.example/redfish/v1/Action?token=querysecret", http.StatusFound)
+			return
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	defer ts.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: ts.URL, HTTPClient: &http.Client{
+		// Answer the redirect target locally if the client does follow it.
+		Transport: roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "bmc.example" {
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: r}, nil
+			}
+			return http.DefaultTransport.RoundTrip(r)
+		}),
+	}})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	resp, err := client.Post("/redfish/v1/Action", nil)
+	schemas.DeferredCleanupHTTPResponse(resp)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "https://bmc.example") || strings.Contains(err.Error(), "secret") {
+		t.Errorf("expected only the scheme and host of the target, got %v", err)
+	}
+}
+
+// TestRedirectCheckRedirectReplacesRequest verifies that a dropped write is
+// reported if the caller's CheckRedirect replaces the request, which leaves the
+// new one without the redirect response that led to it.
+func TestRedirectCheckRedirectReplacesRequest(t *testing.T) {
+	ts, _, _ := recordingServer(nil)
+	defer ts.Close()
+	redirect := redirectingServer(ts.URL, http.StatusFound)
+	defer redirect.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: redirect.URL, HTTPClient: &http.Client{
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			replacement := &http.Request{Method: req.Method, URL: req.URL, Header: http.Header{}}
+			*req = *replacement.WithContext(req.Context())
+			return nil
+		},
+	}})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	_, err = client.Delete("/redfish/v1/Systems/1")
+	var rfErr *schemas.Error
+	if !errors.As(err, &rfErr) || rfErr.HTTPReturnedStatusCode != http.StatusFound {
+		t.Errorf("expected an error with status 302, got %v", err)
+	}
+}
+
+// TestRedirectReadMethodChangedByCheckRedirect verifies that a caller's
+// CheckRedirect can turn a GET into a HEAD, as no write is lost.
+func TestRedirectReadMethodChangedByCheckRedirect(t *testing.T) {
+	ts, _, methods := recordingServer(nil)
+	defer ts.Close()
+	redirect := redirectingServer(ts.URL, http.StatusFound)
+	defer redirect.Close()
+
+	client, err := Connect(ClientConfig{Endpoint: redirect.URL, HTTPClient: &http.Client{
+		CheckRedirect: func(req *http.Request, _ []*http.Request) error {
+			if req.URL.Path == "/redfish/v1/Systems" {
+				req.Method = http.MethodHead
+			}
+			return nil
+		},
+	}})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	resp, err := client.Get("/redfish/v1/Systems")
+	schemas.DeferredCleanupHTTPResponse(resp)
+	if err != nil {
+		t.Errorf("expected the request to succeed, got %v", err)
+	}
+	if got := methods(http.MethodHead); len(got) != 1 {
+		t.Errorf("expected one HEAD to reach the service, got %v", got)
+	}
+}
+
+// TestRedirectWithUnfinishedBody verifies that the error for a dropped write does
+// not wait for the rest of the redirect's body.
+func TestRedirectWithUnfinishedBody(t *testing.T) {
+	release := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			fmt.Fprint(w, "{}")
+			return
+		}
+		w.Header().Set("Location", "https://bmc.example/")
+		w.WriteHeader(http.StatusFound)
+		fmt.Fprint(w, "moved")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	defer ts.Close()
+	defer close(release)
+
+	client, err := Connect(ClientConfig{Endpoint: ts.URL})
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		resp, err := client.Post("/redfish/v1/Action", nil)
+		schemas.DeferredCleanupHTTPResponse(resp)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("expected an error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("still waiting for the body of the redirect")
+	}
+}
