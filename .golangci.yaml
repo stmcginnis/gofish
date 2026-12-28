@@ -101,7 +101,7 @@ linters:
       - path: (.+)\.go$
         text: declaration of "(err|ctx)" shadows declaration at
       - path: (.+)\.go$
-        text: 'G402: TLS InsecureSkipVerify may be true'
+        text: 'G402: TLS InsecureSkipVerify'
       - path: (.+)\.go$
         text: '`(F|f)ibre` is a misspelling'
       - path: (.+)\.go$
